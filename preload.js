@@ -27,6 +27,7 @@ contextBridge.exposeInMainWorld("tmuxChrome", {
     writeSettings: (payload) => ipcRenderer.invoke("app:settings:write", payload),
     readClipboard: () => ipcRenderer.invoke("app:clipboard:read"),
     writeClipboard: (payload) => ipcRenderer.invoke("app:clipboard:write", payload),
+    pickDirectory: (payload) => ipcRenderer.invoke("app:pick-directory", payload),
   },
   ui: {
     sessionContextMenu: (payload) => ipcRenderer.invoke("ui:session-context-menu", payload),

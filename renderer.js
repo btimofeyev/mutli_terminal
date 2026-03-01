@@ -8,7 +8,6 @@ const sessionCount = document.getElementById("sessionCount");
 const sessionSearch = document.getElementById("sessionSearch");
 const sessionList = document.getElementById("sessionList");
 const windowTabs = document.getElementById("windowTabs");
-const newFolderBtn = document.getElementById("newFolderBtn");
 
 const dockNewBtn = document.getElementById("dockNewBtn");
 const dockCloseBtn = document.getElementById("dockCloseBtn");
@@ -79,11 +78,12 @@ fitAddon.fit();
 const defaultSettings = {
   pinnedSessions: [],
   presets: [],
-  folders: [],
-  sessionFolders: {},
+  workingDirectories: [],
+  directoryLastActiveSession: {},
+  sessionRestoreSnapshots: [],
   sessionOrder: [],
-  collapsedFolders: [],
-  lastSort: "recent",
+  collapsedDirectories: [],
+  lastSort: "manual",
   sessionRecency: {},
   sessionActions: {},
 };
@@ -96,6 +96,7 @@ let settings = { ...defaultSettings };
 let sessions = [];
 let filteredSessions = [];
 let activeSession = "";
+let selectedDirectoryId = "";
 let activePtyId = "";
 let windows = [];
 
@@ -110,8 +111,8 @@ let switcherLoadPromise = null;
 let switcherLoadedAt = 0;
 let autoCopySelectionTimer = null;
 let lastAutoCopiedSelection = "";
-let draggingSessionName = "";
 let switcherSessionMeta = new Map();
+const sessionCwdByName = Object.create(null);
 let unreadActivityInitialized = false;
 const sessionUnreadCounts = Object.create(null);
 const sessionActivityFlags = Object.create(null);
@@ -121,6 +122,9 @@ let selectionAnchorSession = "";
 const expectedPtyExitIds = new Set();
 const ptySessionById = new Map();
 let healthRenderTimer = null;
+let refreshInFlight = null;
+let refreshQueued = false;
+let startupRestoreAttempted = false;
 
 const paletteState = {
   open: false,
@@ -161,6 +165,21 @@ function basenameFromPath(value) {
   const clean = String(value).replace(/\/+$/, "");
   const parts = clean.split("/");
   return parts[parts.length - 1] || clean;
+}
+
+function normalizePath(value) {
+  let clean = String(value || "").trim();
+  if (!clean) return "";
+  clean = clean.replace(/\/+/g, "/");
+  if (!clean.startsWith("/")) return "";
+  if (clean.length > 1) clean = clean.replace(/\/+$/, "");
+  return clean || "/";
+}
+
+function directoryDisplayName(pathValue) {
+  const normalized = normalizePath(pathValue);
+  if (normalized === "/") return "/";
+  return basenameFromPath(normalized) || normalized;
 }
 
 function truncateMiddle(value, max = 42) {
@@ -375,6 +394,7 @@ function selectSessionRange(name) {
 
 function rebuildSessionMetaFromPanes(allPanes) {
   const next = new Map();
+  const nextCwd = Object.create(null);
   for (const pane of Array.isArray(allPanes) ? allPanes : []) {
     const sessionName = String(pane?.session || "");
     if (!sessionName) continue;
@@ -391,8 +411,15 @@ function rebuildSessionMetaFromPanes(allPanes) {
       windowIndex: Number(pane?.windowIndex || 0),
       paneIndex: Number(pane?.paneIndex || 0),
     });
+    if (pane?.cwd) {
+      nextCwd[sessionName] = String(pane.cwd || "");
+    }
   }
   switcherSessionMeta = next;
+  for (const key of Object.keys(sessionCwdByName)) {
+    delete sessionCwdByName[key];
+  }
+  Object.assign(sessionCwdByName, nextCwd);
 }
 
 function updateSessionUnreadFromWindows(allWindows) {
@@ -470,6 +497,20 @@ function normalizePresets(items) {
   return output;
 }
 
+function normalizeSessionRestoreSnapshots(items) {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set();
+  const output = [];
+  for (const entry of items) {
+    const name = String(entry?.name || "").trim();
+    if (!name || seen.has(name)) continue;
+    const cwd = normalizePath(entry?.cwd || "");
+    seen.add(name);
+    output.push({ name, cwd });
+  }
+  return output;
+}
+
 function normalizeCommandList(lines) {
   if (!Array.isArray(lines)) return [];
   return lines.map((line) => String(line || "").trim()).filter(Boolean);
@@ -509,50 +550,134 @@ function parseCommandLines(value) {
     .filter(Boolean);
 }
 
-function normalizeFolders(items) {
+function normalizeWorkingDirectories(items) {
   if (!Array.isArray(items)) return [];
-  const seen = new Set();
+  const seenIds = new Set();
+  const seenPaths = new Set();
   const output = [];
-  for (const folder of items) {
-    const name = String(folder?.name || "").trim();
-    const id = toSlug(folder?.id || name);
-    if (!name || !id || seen.has(id)) continue;
-    seen.add(id);
-    output.push({ id, name });
+
+  for (const entry of items) {
+    const dirPath = normalizePath(entry?.path || "");
+    if (!dirPath || seenPaths.has(dirPath)) continue;
+
+    const rawName = String(entry?.name || "").trim();
+    const name = rawName || directoryDisplayName(dirPath);
+    const baseId = toSlug(entry?.id || name || dirPath);
+    if (!baseId) continue;
+
+    let id = baseId;
+    let idx = 2;
+    while (seenIds.has(id)) {
+      id = `${baseId}-${idx}`;
+      idx += 1;
+    }
+
+    seenIds.add(id);
+    seenPaths.add(dirPath);
+    output.push({ id, name, path: dirPath });
+  }
+
+  return output;
+}
+
+function directoryById(directoryId) {
+  return settings.workingDirectories.find((entry) => entry.id === directoryId) || null;
+}
+
+function directoryByPath(pathValue) {
+  const normalized = normalizePath(pathValue);
+  if (!normalized) return null;
+  return settings.workingDirectories.find((entry) => normalizePath(entry.path) === normalized) || null;
+}
+
+function setSelectedDirectory(directoryId) {
+  if (!directoryId || !directoryById(directoryId)) {
+    selectedDirectoryId = "";
+    return;
+  }
+  selectedDirectoryId = directoryId;
+}
+
+function normalizedDirectoryLastActiveMap(rawMap) {
+  const output = {};
+  if (!rawMap || typeof rawMap !== "object") return output;
+  const validPaths = new Set(
+    settings.workingDirectories.map((entry) => normalizePath(entry.path)).filter(Boolean),
+  );
+
+  for (const [rawPath, rawSession] of Object.entries(rawMap)) {
+    const pathKey = normalizePath(rawPath || "");
+    const sessionName = String(rawSession || "").trim();
+    if (!pathKey || !sessionName || !validPaths.has(pathKey)) continue;
+    output[pathKey] = sessionName;
   }
   return output;
 }
 
-function folderById(folderId) {
-  return settings.folders.find((folder) => folder.id === folderId) || null;
+function setDirectoryLastActive(pathValue, sessionName) {
+  const target = directoryByPath(pathValue);
+  const session = String(sessionName || "").trim();
+  if (!target || !session) return;
+  const normalizedPath = normalizePath(target.path);
+  if (!normalizedPath) return;
+  if (settings.directoryLastActiveSession[normalizedPath] === session) return;
+  settings.directoryLastActiveSession[normalizedPath] = session;
+  scheduleSettingsWrite();
 }
 
-function folderIdForSession(sessionName) {
-  const folderId = String(settings.sessionFolders?.[sessionName] || "");
-  if (!folderId) return "";
-  return folderById(folderId) ? folderId : "";
+function clearSessionFromDirectoryLastActive(sessionName) {
+  const target = String(sessionName || "");
+  if (!target) return;
+  let changed = false;
+  for (const [pathKey, value] of Object.entries(settings.directoryLastActiveSession || {})) {
+    if (value !== target) continue;
+    delete settings.directoryLastActiveSession[pathKey];
+    changed = true;
+  }
+  if (changed) scheduleSettingsWrite();
 }
 
-function isFolderCollapsed(folderId) {
-  return settings.collapsedFolders.includes(folderId);
+function isDirectoryCollapsed(directoryId) {
+  return settings.collapsedDirectories.includes(directoryId);
 }
 
-function nextFolderId(name) {
-  const base = toSlug(name) || "group";
-  const existing = new Set(settings.folders.map((folder) => folder.id));
+function setDirectoryCollapsed(directoryId, collapsed) {
+  if (!directoryId) return;
+  const current = new Set(settings.collapsedDirectories);
+  if (collapsed) current.add(directoryId);
+  else current.delete(directoryId);
+  settings.collapsedDirectories = [...current];
+  scheduleSettingsWrite();
+}
+
+function nextWorkingDirectoryId(name) {
+  const base = toSlug(name) || "directory";
+  const existing = new Set(settings.workingDirectories.map((entry) => entry.id));
   if (!existing.has(base)) return base;
   let idx = 2;
   while (existing.has(`${base}-${idx}`)) idx += 1;
   return `${base}-${idx}`;
 }
 
-function setFolderCollapsed(folderId, collapsed) {
-  if (!folderId) return;
-  const current = new Set(settings.collapsedFolders);
-  if (collapsed) current.add(folderId);
-  else current.delete(folderId);
-  settings.collapsedFolders = [...current];
-  scheduleSettingsWrite();
+function pathInsideDirectory(dirPath, cwdPath) {
+  if (!dirPath || !cwdPath) return false;
+  if (dirPath === "/") return cwdPath.startsWith("/");
+  if (cwdPath === dirPath) return true;
+  return cwdPath.startsWith(`${dirPath}/`);
+}
+
+function matchedDirectoryIdForSession(sessionName) {
+  const cwd = normalizePath(sessionCwdByName[sessionName] || "");
+  if (!cwd) return "";
+  let best = null;
+  for (const entry of settings.workingDirectories) {
+    const dirPath = normalizePath(entry.path);
+    if (!dirPath || !pathInsideDirectory(dirPath, cwd)) continue;
+    if (!best || dirPath.length > best.path.length) {
+      best = { id: entry.id, path: dirPath };
+    }
+  }
+  return best ? best.id : "";
 }
 
 function ensureSessionOrder(items) {
@@ -569,65 +694,6 @@ function ensureSessionOrder(items) {
     settings.sessionOrder = ordered;
     scheduleSettingsWrite();
   }
-}
-
-function applySessionFolder(name, folderId) {
-  if (!name) return;
-  if (!folderId) {
-    delete settings.sessionFolders[name];
-  } else {
-    settings.sessionFolders[name] = folderId;
-  }
-}
-
-function moveSessionBefore(draggedSession, targetSession, targetFolderId) {
-  if (!draggedSession || !targetSession || draggedSession === targetSession) return;
-  const names = new Set(sessions.map((session) => session.name));
-  if (!names.has(draggedSession) || !names.has(targetSession)) return;
-
-  const order = settings.sessionOrder.filter((name) => names.has(name) && name !== draggedSession);
-  const targetIndex = order.indexOf(targetSession);
-  if (targetIndex < 0) return;
-  order.splice(targetIndex, 0, draggedSession);
-
-  settings.sessionOrder = order;
-  applySessionFolder(draggedSession, targetFolderId);
-  settings.lastSort = "manual";
-  scheduleSettingsWrite();
-
-  sessions = sortSessions(sessions);
-  renderSessions();
-  if (paletteState.open) renderPalette();
-}
-
-function moveSessionToFolderEnd(draggedSession, folderId) {
-  if (!draggedSession) return;
-  const names = new Set(sessions.map((session) => session.name));
-  if (!names.has(draggedSession)) return;
-
-  const nextMap = { ...(settings.sessionFolders || {}) };
-  if (folderId) nextMap[draggedSession] = folderId;
-  else delete nextMap[draggedSession];
-
-  const order = settings.sessionOrder.filter((name) => names.has(name) && name !== draggedSession);
-  let insertAt = -1;
-  for (let idx = 0; idx < order.length; idx += 1) {
-    const name = order[idx];
-    const currentFolder = String(nextMap[name] || "");
-    if (currentFolder === folderId) insertAt = idx;
-  }
-
-  if (insertAt >= 0) order.splice(insertAt + 1, 0, draggedSession);
-  else order.push(draggedSession);
-
-  settings.sessionOrder = order;
-  settings.sessionFolders = nextMap;
-  settings.lastSort = "manual";
-  scheduleSettingsWrite();
-
-  sessions = sortSessions(sessions);
-  renderSessions();
-  if (paletteState.open) renderPalette();
 }
 
 function isSessionPinned(name) {
@@ -674,29 +740,29 @@ function sessionQuickActionAvailability(name) {
 
 function pruneSettingsToSessions(items) {
   const names = new Set(items.map((session) => session.name));
+  const hasLiveSessions = names.size > 0;
 
-  const nextPinned = settings.pinnedSessions.filter((name) => names.has(name));
+  const nextPinned = hasLiveSessions
+    ? settings.pinnedSessions.filter((name) => names.has(name))
+    : [...settings.pinnedSessions];
   const pinChanged = nextPinned.length !== settings.pinnedSessions.length;
   settings.pinnedSessions = nextPinned;
-
-  const folderIds = new Set(settings.folders.map((folder) => folder.id));
-  let folderMapChanged = false;
-  for (const [sessionName, folderId] of Object.entries(settings.sessionFolders || {})) {
-    if (!names.has(sessionName) || !folderIds.has(folderId)) {
-      delete settings.sessionFolders[sessionName];
-      folderMapChanged = true;
-    }
-  }
-
-  const nextCollapsed = (settings.collapsedFolders || []).filter((folderId) => folderIds.has(folderId));
+  const directoryIds = new Set(settings.workingDirectories.map((entry) => entry.id));
+  const nextCollapsed = (settings.collapsedDirectories || []).filter((directoryId) =>
+    directoryIds.has(directoryId),
+  );
   const collapsedChanged =
-    nextCollapsed.length !== settings.collapsedFolders.length ||
-    nextCollapsed.some((folderId, idx) => settings.collapsedFolders[idx] !== folderId);
-  settings.collapsedFolders = nextCollapsed;
+    nextCollapsed.length !== settings.collapsedDirectories.length ||
+    nextCollapsed.some((directoryId, idx) => settings.collapsedDirectories[idx] !== directoryId);
+  settings.collapsedDirectories = nextCollapsed;
 
-  const nextOrder = (settings.sessionOrder || []).filter((name) => names.has(name));
-  for (const session of items) {
-    if (!nextOrder.includes(session.name)) nextOrder.push(session.name);
+  const nextOrder = hasLiveSessions
+    ? (settings.sessionOrder || []).filter((name) => names.has(name))
+    : [...(settings.sessionOrder || [])];
+  if (hasLiveSessions) {
+    for (const session of items) {
+      if (!nextOrder.includes(session.name)) nextOrder.push(session.name);
+    }
   }
   const orderChanged =
     nextOrder.length !== settings.sessionOrder.length ||
@@ -704,22 +770,59 @@ function pruneSettingsToSessions(items) {
   settings.sessionOrder = nextOrder;
 
   let recencyChanged = false;
-  for (const key of Object.keys(settings.sessionRecency)) {
-    if (!names.has(key)) {
-      delete settings.sessionRecency[key];
-      recencyChanged = true;
+  if (hasLiveSessions) {
+    for (const key of Object.keys(settings.sessionRecency)) {
+      if (!names.has(key)) {
+        delete settings.sessionRecency[key];
+        recencyChanged = true;
+      }
     }
   }
 
   let actionsChanged = false;
-  for (const key of Object.keys(settings.sessionActions || {})) {
-    if (!names.has(key)) {
-      delete settings.sessionActions[key];
-      actionsChanged = true;
+  if (hasLiveSessions) {
+    for (const key of Object.keys(settings.sessionActions || {})) {
+      if (!names.has(key)) {
+        delete settings.sessionActions[key];
+        actionsChanged = true;
+      }
     }
   }
 
-  if (pinChanged || recencyChanged || folderMapChanged || orderChanged || collapsedChanged || actionsChanged) {
+  let directoryLastActiveChanged = false;
+  const safeDirectoryLastActive = normalizedDirectoryLastActiveMap(settings.directoryLastActiveSession);
+  if (hasLiveSessions) {
+    for (const [pathKey, sessionName] of Object.entries(safeDirectoryLastActive)) {
+      if (names.has(sessionName)) continue;
+      delete safeDirectoryLastActive[pathKey];
+      directoryLastActiveChanged = true;
+    }
+  }
+  const previousDirectoryLastActive = settings.directoryLastActiveSession || {};
+  if (!directoryLastActiveChanged) {
+    const prevKeys = Object.keys(previousDirectoryLastActive);
+    const nextKeys = Object.keys(safeDirectoryLastActive);
+    if (prevKeys.length !== nextKeys.length) {
+      directoryLastActiveChanged = true;
+    } else {
+      for (const key of nextKeys) {
+        if (previousDirectoryLastActive[key] !== safeDirectoryLastActive[key]) {
+          directoryLastActiveChanged = true;
+          break;
+        }
+      }
+    }
+  }
+  settings.directoryLastActiveSession = safeDirectoryLastActive;
+
+  if (
+    pinChanged ||
+    recencyChanged ||
+    orderChanged ||
+    collapsedChanged ||
+    actionsChanged ||
+    directoryLastActiveChanged
+  ) {
     scheduleSettingsWrite();
   }
 
@@ -740,6 +843,12 @@ function pruneSettingsToSessions(items) {
   }
   for (const name of [...switcherSessionMeta.keys()]) {
     if (!names.has(name)) switcherSessionMeta.delete(name);
+  }
+  for (const key of Object.keys(sessionCwdByName)) {
+    if (!names.has(key)) delete sessionCwdByName[key];
+  }
+  if (selectedDirectoryId && !directoryIds.has(selectedDirectoryId)) {
+    selectedDirectoryId = "";
   }
   if (names.size === 0) {
     unreadActivityInitialized = false;
@@ -786,7 +895,7 @@ function ensureRecencyFromSessions(items) {
 
 function sortSessions(items) {
   const sorted = [...items];
-  const sortMode = settings.lastSort || "recent";
+  const sortMode = settings.lastSort || "manual";
 
   if (sortMode === "manual") {
     const orderIndex = new Map();
@@ -809,10 +918,6 @@ function sortSessions(items) {
     if (sortMode === "name") {
       return a.name.localeCompare(b.name);
     }
-
-    const recA = Number(settings.sessionRecency[a.name] || 0);
-    const recB = Number(settings.sessionRecency[b.name] || 0);
-    if (recA !== recB) return recB - recA;
     return a.name.localeCompare(b.name);
   });
 }
@@ -821,6 +926,87 @@ function markSessionRecent(name) {
   if (!name) return;
   settings.sessionRecency[name] = Date.now();
   scheduleSettingsWrite();
+}
+
+function sessionRestoreSnapshotsEqual(left, right) {
+  if (left.length !== right.length) return false;
+  for (let idx = 0; idx < left.length; idx += 1) {
+    if (left[idx].name !== right[idx].name) return false;
+    if (left[idx].cwd !== right[idx].cwd) return false;
+  }
+  return true;
+}
+
+function buildSessionRestoreSnapshots(items) {
+  const output = [];
+  const seen = new Set();
+  for (const session of Array.isArray(items) ? items : []) {
+    const name = String(session?.name || "").trim();
+    if (!name || seen.has(name)) continue;
+    let cwd = normalizePath(sessionCwdByName[name] || "");
+    if (!cwd && settings.directoryLastActiveSession && typeof settings.directoryLastActiveSession === "object") {
+      for (const [pathKey, sessionName] of Object.entries(settings.directoryLastActiveSession)) {
+        if (String(sessionName || "").trim() !== name) continue;
+        cwd = normalizePath(pathKey);
+        if (cwd) break;
+      }
+    }
+    seen.add(name);
+    output.push({ name, cwd });
+  }
+  return output;
+}
+
+function syncSessionRestoreSnapshots(items) {
+  if (!Array.isArray(items) || items.length === 0) return false;
+  const next = normalizeSessionRestoreSnapshots(buildSessionRestoreSnapshots(items));
+  const previous = normalizeSessionRestoreSnapshots(settings.sessionRestoreSnapshots);
+  if (sessionRestoreSnapshotsEqual(previous, next)) return false;
+  settings.sessionRestoreSnapshots = next;
+  scheduleSettingsWrite();
+  return true;
+}
+
+async function restoreSessionsFromSettings() {
+  let snapshots = normalizeSessionRestoreSnapshots(settings.sessionRestoreSnapshots);
+  if (snapshots.length === 0 && settings.directoryLastActiveSession) {
+    snapshots = normalizeSessionRestoreSnapshots(
+      Object.entries(settings.directoryLastActiveSession).map(([pathKey, sessionName]) => ({
+        name: String(sessionName || "").trim(),
+        cwd: normalizePath(pathKey || ""),
+      })),
+    );
+  }
+  if (snapshots.length === 0) return { restored: 0, failed: 0 };
+
+  let restored = 0;
+  let failed = 0;
+  for (const snapshot of snapshots) {
+    try {
+      const created = await api.tmux.createSession({
+        name: snapshot.name,
+        cwd: snapshot.cwd || "",
+      });
+      if (created?.session) restored += 1;
+      else failed += 1;
+    } catch {
+      failed += 1;
+      if (!snapshot.cwd) continue;
+      try {
+        const retry = await api.tmux.createSession({
+          name: snapshot.name,
+        });
+        if (retry?.session) {
+          restored += 1;
+          failed -= 1;
+        }
+      } catch {
+        // Keep failure count from first attempt.
+      }
+    }
+  }
+
+  return { restored, failed };
 }
 
 function scheduleSettingsWrite() {
@@ -870,7 +1056,6 @@ function updateUiState() {
   dockCloseBtn.disabled = disabledByBusy || !activeSession;
   dockNewBtn.disabled = disabledByBusy;
   dockPaletteBtn.disabled = disabledByBusy;
-  if (newFolderBtn) newFolderBtn.disabled = disabledByBusy;
 
   updateStatusline();
 }
@@ -955,10 +1140,10 @@ async function loadSwitcherData(options = {}) {
 function showNoSessionTerminalState() {
   terminal.clear();
   terminal.write("\r\nNo tmux sessions yet.\r\n");
-  terminal.write("Use New to create one from your current folder.\r\n\r\n");
+  terminal.write("Add a working directory, then create a session from its + button.\r\n\r\n");
 }
 
-async function openSessionContextMenuFlow(session, folderId, event) {
+async function openSessionContextMenuFlow(session, event) {
   if (!session?.name) return;
   event?.preventDefault?.();
   event?.stopPropagation?.();
@@ -966,8 +1151,6 @@ async function openSessionContextMenuFlow(session, folderId, event) {
   const result = await api.ui.sessionContextMenu({
     sessionName: session.name,
     pinned: isSessionPinned(session.name),
-    currentFolderId: folderId || "",
-    folders: settings.folders,
     quickActions: sessionQuickActionAvailability(session.name),
     x: event?.clientX,
     y: event?.clientY,
@@ -1009,68 +1192,115 @@ async function openSessionContextMenuFlow(session, folderId, event) {
     return;
   }
 
-  if (result.action === "move-folder") {
-    moveSessionToFolderEnd(session.name, String(result.folderId || ""));
-    return;
-  }
-
   if (result.action === "close") {
     await closeSessionByNameFlow(session.name);
   }
 }
 
-function renderSessionRow(session, folderId) {
+function sessionMatchesQuery(session, queryLower) {
+  if (!queryLower) return true;
+  const name = String(session?.name || "").toLowerCase();
+  const cwd = String(sessionCwdByName[session?.name] || "").toLowerCase();
+  return name.includes(queryLower) || cwd.includes(queryLower);
+}
+
+function buildDirectoryGroups(query) {
+  const queryLower = String(query || "").trim().toLowerCase();
+  const groups = settings.workingDirectories.map((directory) => ({
+    id: directory.id,
+    name: directory.name,
+    path: directory.path,
+    directory,
+    unassigned: false,
+    sessions: [],
+  }));
+  const groupMap = new Map(groups.map((group) => [group.id, group]));
+  const unassigned = {
+    id: "",
+    name: "Unassigned Sessions",
+    path: "",
+    directory: null,
+    unassigned: true,
+    sessions: [],
+  };
+
+  for (const session of sessions) {
+    const directoryId = matchedDirectoryIdForSession(session.name);
+    if (directoryId && groupMap.has(directoryId)) {
+      groupMap.get(directoryId).sessions.push(session);
+      continue;
+    }
+    unassigned.sessions.push(session);
+  }
+
+  if (!queryLower) {
+    const output = [...groups];
+    if (unassigned.sessions.length > 0) output.push(unassigned);
+    return output;
+  }
+
+  const filtered = [];
+  for (const group of groups) {
+    const directoryMatch = `${group.name} ${group.path}`.toLowerCase().includes(queryLower);
+    const matchingSessions = group.sessions.filter((session) => sessionMatchesQuery(session, queryLower));
+    if (!directoryMatch && matchingSessions.length === 0) continue;
+    filtered.push({
+      ...group,
+      sessions: directoryMatch ? group.sessions : matchingSessions,
+    });
+  }
+
+  const matchingUnassigned = unassigned.sessions.filter((session) => sessionMatchesQuery(session, queryLower));
+  if (matchingUnassigned.length > 0) {
+    filtered.push({
+      ...unassigned,
+      sessions: matchingUnassigned,
+    });
+  }
+
+  return filtered;
+}
+
+function directoryPrimarySession(group) {
+  if (!group?.directory?.path) return "";
+  const pathKey = normalizePath(group.directory.path);
+  const preferred = String(settings.directoryLastActiveSession[pathKey] || "").trim();
+  if (preferred && byName(preferred)) {
+    return preferred;
+  }
+  if (Array.isArray(group.sessions) && group.sessions.length > 0) {
+    return String(group.sessions[0].name || "");
+  }
+  return "";
+}
+
+async function activateDirectoryPrimaryFlow(group) {
+  const directory = group?.directory;
+  if (!directory) return;
+
+  const targetSession = directoryPrimarySession(group);
+  if (targetSession) {
+    setSingleSessionSelection(targetSession);
+    await openSession(targetSession);
+    return;
+  }
+
+  await createSessionForDirectoryFlow(directory, { startCodex: false });
+}
+
+function renderSessionRow(session) {
   const pinned = isSessionPinned(session.name);
   const unreadCount = getSessionUnreadCount(session.name);
   const health = sessionHealthFor(session);
   const row = document.createElement("div");
   row.className = `session-row ${session.name === activeSession ? "active" : ""}`;
   row.dataset.session = session.name;
-  row.draggable = true;
-
-  const startDrag = (event) => {
-    draggingSessionName = session.name;
-    row.classList.add("dragging");
-    if (event.dataTransfer) {
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", session.name);
-    }
-  };
-
-  const endDrag = () => {
-    draggingSessionName = "";
-    row.classList.remove("dragging");
-    sessionList.querySelectorAll(".drop-target").forEach((el) => el.classList.remove("drop-target"));
-  };
-
-  row.addEventListener("dragstart", startDrag);
-  row.addEventListener("dragend", endDrag);
-
-  row.addEventListener("dragover", (event) => {
-    if (!draggingSessionName || draggingSessionName === session.name) return;
-    event.preventDefault();
-    row.classList.add("drop-target");
-  });
-
-  row.addEventListener("dragleave", () => {
-    row.classList.remove("drop-target");
-  });
-
-  row.addEventListener("drop", (event) => {
-    if (!draggingSessionName || draggingSessionName === session.name) return;
-    event.preventDefault();
-    row.classList.remove("drop-target");
-    moveSessionBefore(draggingSessionName, session.name, folderId);
-  });
 
   const main = document.createElement("button");
   main.className = `session-item ${session.name === activeSession ? "active" : ""} ${pinned ? "pinned" : ""}`;
   const tooltip = [sessionTooltipText(session.name)];
   if (health.reason) tooltip.push(`error: ${health.reason}`);
   main.title = tooltip.filter(Boolean).join("\n");
-  main.draggable = true;
-  main.addEventListener("dragstart", startDrag);
-  main.addEventListener("dragend", endDrag);
 
   const dot = document.createElement("span");
   dot.className = `session-dot ${health.state}`;
@@ -1114,7 +1344,7 @@ function renderSessionRow(session, folderId) {
     if (!isSessionSelected(session.name)) {
       setSingleSessionSelection(session.name);
     }
-    openSessionContextMenuFlow(session, folderId, event).catch((error) => {
+    openSessionContextMenuFlow(session, event).catch((error) => {
       showToast(error.message || String(error), "error");
     });
   });
@@ -1133,114 +1363,136 @@ function renderSessionRow(session, folderId) {
   return row;
 }
 
-function buildSessionGroups(items, query) {
-  if (query) {
-    return [{ id: "search", name: "Results", sessions: items, search: true }];
-  }
-
-  const folderGroups = settings.folders.map((folder) => ({
-    id: folder.id,
-    name: folder.name,
-    sessions: [],
-    search: false,
-  }));
-  const folderMap = new Map(folderGroups.map((group) => [group.id, group]));
-  const ungrouped = { id: "", name: "Ungrouped", sessions: [], search: false };
-
-  for (const session of items) {
-    const folderId = folderIdForSession(session.name);
-    if (folderId && folderMap.has(folderId)) {
-      folderMap.get(folderId).sessions.push(session);
-    } else {
-      ungrouped.sessions.push(session);
-    }
-  }
-
-  const groups = [...folderGroups];
-  const includeUngrouped =
-    settings.folders.length > 0 || ungrouped.sessions.length > 0 || groups.length === 0;
-  if (includeUngrouped) {
-    groups.unshift(ungrouped);
-  }
-  return groups;
-}
-
 function renderSessions() {
-  const query = sessionSearch.value.trim().toLowerCase();
-  filteredSessions = sessions.filter((s) => s.name.toLowerCase().includes(query));
-
-  sessionCount.textContent = String(sessions.length);
+  const query = sessionSearch.value.trim();
+  filteredSessions = sessions.filter((session) => sessionMatchesQuery(session, query.toLowerCase()));
+  sessionCount.textContent = String(settings.workingDirectories.length);
   sessionList.innerHTML = "";
 
-  if (filteredSessions.length === 0) {
+  const groups = buildDirectoryGroups(query);
+
+  if (groups.length === 0) {
     const empty = document.createElement("div");
     empty.className = "session-empty";
-    empty.textContent = query ? "No matching sessions" : "No sessions";
+    empty.textContent = query ? "No matching directories or sessions" : "No directories yet";
     sessionList.appendChild(empty);
     return;
   }
 
-  const groups = buildSessionGroups(filteredSessions, query);
-
   for (const group of groups) {
     const section = document.createElement("section");
     section.className = "folder-section";
-    const collapsed = !group.search && group.id && isFolderCollapsed(group.id);
+    const collapsed = group.id ? isDirectoryCollapsed(group.id) : false;
+    const selected = Boolean(group.id && group.id === selectedDirectoryId);
 
-    if (!group.search) {
-      const header = document.createElement("button");
-      header.className = "folder-header";
-      header.type = "button";
-      if (!group.id) header.classList.add("static");
-      if (collapsed) header.classList.add("collapsed");
+    const header = document.createElement("div");
+    header.className =
+      `folder-header${group.id ? "" : " static"}${collapsed ? " collapsed" : ""}` +
+      `${selected ? " selected" : ""}`;
 
-      const labelWrap = document.createElement("span");
-      labelWrap.className = "folder-label";
+    const mainBtn = document.createElement("button");
+    mainBtn.className = "folder-header-main";
+    mainBtn.type = "button";
+    mainBtn.title = group.path ? `${group.name}\n${group.path}` : group.name;
 
-      if (group.id) {
-        const caret = document.createElement("span");
-        caret.className = "folder-caret";
-        caret.textContent = collapsed ? "▸" : "▾";
-        labelWrap.appendChild(caret);
-      }
+    const labelWrap = document.createElement("span");
+    labelWrap.className = "folder-label";
 
-      const label = document.createElement("span");
-      label.className = "folder-name";
-      label.textContent = group.name;
-      labelWrap.appendChild(label);
-
-      const count = document.createElement("span");
-      count.className = "folder-count";
-      count.textContent = String(group.sessions.length);
-
-      header.appendChild(labelWrap);
-      header.appendChild(count);
-      header.addEventListener("click", () => {
-        if (!group.id) return;
-        const collapsed = isFolderCollapsed(group.id);
-        setFolderCollapsed(group.id, !collapsed);
-        renderSessions();
-      });
-
-      header.addEventListener("dragover", (event) => {
-        if (!draggingSessionName) return;
-        event.preventDefault();
-        header.classList.add("drop-target");
-      });
-
-      header.addEventListener("dragleave", () => {
-        header.classList.remove("drop-target");
-      });
-
-      header.addEventListener("drop", (event) => {
-        if (!draggingSessionName) return;
-        event.preventDefault();
-        header.classList.remove("drop-target");
-        moveSessionToFolderEnd(draggingSessionName, group.id || "");
-      });
-
-      section.appendChild(header);
+    if (group.id) {
+      const caret = document.createElement("span");
+      caret.className = "folder-caret";
+      caret.textContent = collapsed ? "▸" : "▾";
+      labelWrap.appendChild(caret);
     }
+
+    const label = document.createElement("span");
+    label.className = "folder-name";
+    label.textContent = group.name;
+    labelWrap.appendChild(label);
+    mainBtn.appendChild(labelWrap);
+
+    const count = document.createElement("span");
+    count.className = "folder-count";
+    count.textContent = String(group.sessions.length);
+    mainBtn.appendChild(count);
+
+    mainBtn.addEventListener("click", () => {
+      if (!group.id) return;
+      setSelectedDirectory(group.id);
+      setDirectoryCollapsed(group.id, !collapsed);
+      renderSessions();
+    });
+
+    mainBtn.addEventListener("keydown", (event) => {
+      if (!group.directory) return;
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      setSelectedDirectory(group.id);
+      activateDirectoryPrimaryFlow(group).catch((error) => {
+        showToast(error.message || String(error), "error");
+      });
+    });
+
+    mainBtn.addEventListener("dblclick", (event) => {
+      if (!group.directory) return;
+      event.preventDefault();
+      setSelectedDirectory(group.id);
+      activateDirectoryPrimaryFlow(group).catch((error) => {
+        showToast(error.message || String(error), "error");
+      });
+    });
+
+    header.appendChild(mainBtn);
+
+    if (group.directory) {
+      const actions = document.createElement("div");
+      actions.className = "folder-row-actions";
+
+      const addBtn = document.createElement("button");
+      addBtn.className = "folder-head-btn";
+      addBtn.type = "button";
+      addBtn.title = `New shell session in ${group.name}`;
+      addBtn.textContent = "+";
+      addBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        setSelectedDirectory(group.id);
+        createSessionForDirectoryFlow(group.directory, { startCodex: false }).catch((error) => {
+          showToast(error.message || String(error), "error");
+        });
+      });
+      actions.appendChild(addBtn);
+
+      const codexBtn = document.createElement("button");
+      codexBtn.className = "folder-head-btn";
+      codexBtn.type = "button";
+      codexBtn.title = `New codex session in ${group.name}`;
+      codexBtn.textContent = "C";
+      codexBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        setSelectedDirectory(group.id);
+        createSessionForDirectoryFlow(group.directory, { startCodex: true }).catch((error) => {
+          showToast(error.message || String(error), "error");
+        });
+      });
+      actions.appendChild(codexBtn);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.className = "folder-head-btn danger";
+      removeBtn.type = "button";
+      removeBtn.title = `Remove ${group.name}`;
+      removeBtn.textContent = "×";
+      removeBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        removeWorkingDirectoryFlow(group.directory).catch((error) => {
+          showToast(error.message || String(error), "error");
+        });
+      });
+      actions.appendChild(removeBtn);
+
+      header.appendChild(actions);
+    }
+
+    section.appendChild(header);
 
     if (collapsed) {
       sessionList.appendChild(section);
@@ -1250,29 +1502,17 @@ function renderSessions() {
     const body = document.createElement("div");
     body.className = "folder-body";
 
-    if (!group.search) {
-      body.addEventListener("dragover", (event) => {
-        if (!draggingSessionName) return;
-        event.preventDefault();
-        body.classList.add("drop-target");
-      });
-
-      body.addEventListener("dragleave", () => {
-        body.classList.remove("drop-target");
-      });
-
-      body.addEventListener("drop", (event) => {
-        if (!draggingSessionName) return;
-        event.preventDefault();
-        body.classList.remove("drop-target");
-        moveSessionToFolderEnd(draggingSessionName, group.id || "");
-      });
-    }
-
     for (const session of group.sessions) {
-      const rowFolderId = group.search ? folderIdForSession(session.name) : group.id || "";
-      body.appendChild(renderSessionRow(session, rowFolderId));
+      body.appendChild(renderSessionRow(session));
     }
+
+    if (group.sessions.length === 0 && group.directory) {
+      const empty = document.createElement("div");
+      empty.className = "session-empty";
+      empty.textContent = "No sessions in this directory yet";
+      body.appendChild(empty);
+    }
+
     section.appendChild(body);
     sessionList.appendChild(section);
   }
@@ -1296,8 +1536,10 @@ async function resizePty() {
 async function openSession(name) {
   if (!name) return;
   if (activeSession === name && activePtyId) {
+    const activeDirectoryId = matchedDirectoryIdForSession(name);
+    if (activeDirectoryId) setSelectedDirectory(activeDirectoryId);
+    else selectedDirectoryId = "";
     clearSessionUnread(name);
-    markSessionRecent(name);
     renderSessions();
     return;
   }
@@ -1306,13 +1548,22 @@ async function openSession(name) {
   terminal.clear();
 
   activeSession = name;
+  const activeDirectoryId = matchedDirectoryIdForSession(name);
+  if (activeDirectoryId) {
+    setSelectedDirectory(activeDirectoryId);
+    const directory = directoryById(activeDirectoryId);
+    if (directory?.path) {
+      setDirectoryLastActive(directory.path, name);
+    }
+  } else {
+    selectedDirectoryId = "";
+  }
   clearSessionUnread(name);
   const runtime = ensureSessionRuntime(name);
   if (runtime) {
     runtime.errorReason = "";
     runtime.errorAt = 0;
   }
-  markSessionRecent(name);
   updateUiState();
   renderSessions();
 
@@ -1333,11 +1584,22 @@ async function openSession(name) {
   updateUiState();
 }
 
-async function refreshSessions() {
-  const raw = await api.tmux.sessions();
+async function refreshSessionsInternal() {
+  const [raw, allPanes, allWindows] = await Promise.all([
+    api.tmux.sessions(),
+    api.tmux.listPanes({}),
+    api.tmux.listAllWindows(),
+  ]);
   ensureRecencyFromSessions(raw);
+  ensureSessionOrder(raw);
   pruneSettingsToSessions(raw);
   sessions = sortSessions(raw);
+  switcherPanes = Array.isArray(allPanes) ? allPanes : [];
+  switcherWindows = Array.isArray(allWindows) ? allWindows : [];
+  rebuildSessionMetaFromPanes(switcherPanes);
+  syncSessionRestoreSnapshots(sessions);
+  updateSessionUnreadFromWindows(switcherWindows);
+  switcherLoadedAt = Date.now();
 
   if (sessions.length === 0) {
     switcherWindows = [];
@@ -1375,8 +1637,25 @@ async function refreshSessions() {
   await refreshWindows();
   renderSessions();
   updateUiState();
-  void loadSwitcherData({ force: true }).catch(() => {});
   scheduleSettingsWrite();
+}
+
+async function refreshSessions() {
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return refreshInFlight;
+  }
+
+  refreshInFlight = (async () => {
+    do {
+      refreshQueued = false;
+      await refreshSessionsInternal();
+    } while (refreshQueued);
+  })().finally(() => {
+    refreshInFlight = null;
+  });
+
+  return refreshInFlight;
 }
 
 function closePalette() {
@@ -1488,9 +1767,9 @@ function getActionItems() {
     {
       type: "action",
       id: "folder-create",
-      label: "Create Folder",
-      meta: "Organize sessions in sidebar",
-      run: async () => createFolderFlow(),
+      label: "Add Working Directory",
+      meta: "Manage directory sidebar",
+      run: async () => createWorkingDirectoryFlow(),
     },
     {
       type: "action",
@@ -1553,7 +1832,7 @@ function getActionItems() {
 }
 
 function getNewSessionItems() {
-  const sourceHint = activeSession ? `Use ${activeSession} folder` : "Use home folder";
+  const sourceHint = activeSession ? `Use ${activeSession} cwd` : "Use home directory";
   return [
     {
       type: "new-session",
@@ -1679,6 +1958,7 @@ function getWindowItems() {
     type: "window",
     id: `window:${win.session}:${win.index}`,
     sessionName: win.session,
+    windowIndex: Number(win.index || 0),
     label: `Window: ${win.session}:${win.index} ${win.name || "window"}`,
     meta: `${win.panes} panes${win.active ? " · active" : ""}`,
     run: async () => switchToWindowFlow(win),
@@ -1690,6 +1970,8 @@ function getPaneItems() {
     type: "pane",
     id: `pane:${pane.paneId}`,
     sessionName: pane.session,
+    windowIndex: Number(pane.windowIndex || 0),
+    paneIndex: Number(pane.paneIndex || 0),
     label: `Pane: ${pane.session}:${pane.windowIndex}.${pane.paneIndex} ${pane.command || "shell"}`,
     meta: truncateMiddle(pane.cwd || pane.windowName || "", 44),
     run: async () => switchToPaneFlow(pane),
@@ -1702,7 +1984,14 @@ function shortenLabel(value, max = 10) {
 }
 
 function recentSessionNames(limit = 2) {
-  return sessions.slice(0, limit).map((session) => shortenLabel(session.name, 10));
+  return [...sessions]
+    .sort((a, b) => {
+      const recA = Number(settings.sessionRecency[a.name] || 0);
+      const recB = Number(settings.sessionRecency[b.name] || 0);
+      return recB - recA;
+    })
+    .slice(0, limit)
+    .map((session) => shortenLabel(session.name, 10));
 }
 
 function sectionTitleForType(type) {
@@ -1742,35 +2031,88 @@ function typeOrderForMode(mode) {
   };
 }
 
-function switcherPriority(item, query) {
-  const queryLower = String(query || "").toLowerCase();
-  let priority = 0;
+function sessionOrderLookup() {
+  const index = new Map();
+  settings.sessionOrder.forEach((name, idx) => index.set(name, idx));
+  return index;
+}
 
-  if (item.type === "session") priority += 1000;
-  if (item.type === "window") priority += 660;
-  if (item.type === "pane") priority += 520;
+function switcherCurrentDirectoryId() {
+  if (selectedDirectoryId && directoryById(selectedDirectoryId)) {
+    return selectedDirectoryId;
+  }
+  if (!activeSession) return "";
+  return matchedDirectoryIdForSession(activeSession);
+}
 
-  if (item.sessionName && item.sessionName === activeSession) priority += 130;
+function switcherItemDirectoryId(item) {
+  const sessionName = String(item?.sessionName || "");
+  if (!sessionName) return "";
+  return matchedDirectoryIdForSession(sessionName);
+}
 
-  if (item.type === "session" && item.sessionName) {
-    if (isSessionPinned(item.sessionName)) priority += 160;
-    priority += Math.min(200, getSessionUnreadCount(item.sessionName) * 45);
+function switcherMatchKind(item, queryLower) {
+  if (!queryLower) return "none";
+  const sessionName = String(item?.sessionName || "").toLowerCase();
+  const hay = `${item?.label || ""} ${item?.meta || ""}`.toLowerCase();
+  if ((sessionName && sessionName.includes(queryLower)) || hay.includes(queryLower)) {
+    return "exact";
+  }
+  return Number(item?.score || -1) >= 0 ? "fuzzy" : "none";
+}
 
-    const recency = Number(settings.sessionRecency[item.sessionName] || 0);
-    if (recency > 0) {
-      const minutesAgo = Math.floor((Date.now() - recency) / 60_000);
-      priority += Math.max(0, 90 - minutesAgo);
-    }
+function switcherBucket(item, queryLower, currentDirectoryId) {
+  const directoryId = switcherItemDirectoryId(item);
+  const inCurrent = Boolean(currentDirectoryId && directoryId && directoryId === currentDirectoryId);
+  const unassigned = !directoryId;
+  const matchKind = switcherMatchKind(item, queryLower);
+  const exact = matchKind === "exact";
+
+  if (inCurrent && exact) return 0;
+  if (inCurrent) return 1;
+  if (!unassigned && exact) return 2;
+  if (!unassigned) return 3;
+  return 4;
+}
+
+function compareSwitchItems(a, b, query, orderIndex) {
+  const queryLower = String(query || "").trim().toLowerCase();
+  const currentDirectoryId = switcherCurrentDirectoryId();
+  const bucketA = switcherBucket(a, queryLower, currentDirectoryId);
+  const bucketB = switcherBucket(b, queryLower, currentDirectoryId);
+  if (bucketA !== bucketB) return bucketA - bucketB;
+
+  const typeOrder = { session: 0, window: 1, pane: 2 };
+  const typeA = typeOrder[a.type] ?? 99;
+  const typeB = typeOrder[b.type] ?? 99;
+  if (typeA !== typeB) return typeA - typeB;
+
+  const activeOrderIndex = orderIndex || sessionOrderLookup();
+  const idxA = activeOrderIndex.has(a.sessionName)
+    ? activeOrderIndex.get(a.sessionName)
+    : Number.MAX_SAFE_INTEGER;
+  const idxB = activeOrderIndex.has(b.sessionName)
+    ? activeOrderIndex.get(b.sessionName)
+    : Number.MAX_SAFE_INTEGER;
+  if (idxA !== idxB) return idxA - idxB;
+
+  if (a.type === "window" && b.type === "window") {
+    const wa = Number(a.windowIndex || 0);
+    const wb = Number(b.windowIndex || 0);
+    if (wa !== wb) return wa - wb;
   }
 
-  if (queryLower) {
-    const hay = `${item.label} ${item.meta || ""}`.toLowerCase();
-    if (hay.startsWith(queryLower)) priority += 120;
-    if (hay.includes(` ${queryLower}`)) priority += 45;
+  if (a.type === "pane" && b.type === "pane") {
+    const wa = Number(a.windowIndex || 0);
+    const wb = Number(b.windowIndex || 0);
+    if (wa !== wb) return wa - wb;
+    const pa = Number(a.paneIndex || 0);
+    const pb = Number(b.paneIndex || 0);
+    if (pa !== pb) return pa - pb;
   }
 
-  priority += Number(item.score || 0) * 6;
-  return priority;
+  if (a.score !== b.score) return b.score - a.score;
+  return a.label.localeCompare(b.label);
 }
 
 function buildPaletteItems() {
@@ -1797,11 +2139,10 @@ function buildPaletteItems() {
     })
     .filter((item) => item.score >= 0 && !item.disabled);
 
+  const switchOrderIndex = paletteState.mode === "switch" ? sessionOrderLookup() : null;
   withScore.sort((a, b) => {
     if (paletteState.mode === "switch") {
-      const priorityA = switcherPriority(a, query);
-      const priorityB = switcherPriority(b, query);
-      if (priorityA !== priorityB) return priorityB - priorityA;
+      return compareSwitchItems(a, b, query, switchOrderIndex);
     }
 
     const orderA = typeOrder[a.type] ?? 99;
@@ -1895,7 +2236,9 @@ function renderPalette() {
   const recentText = recent.length > 0 ? ` · Recent ${recent.join(" / ")}` : "";
 
   if (paletteState.mode === "switch") {
-    paletteHint.textContent = `Global switcher · Enter jump · Esc close · ${primaryModifierLabel}+K open${recentText}`;
+    paletteHint.textContent =
+      `Global switcher · Enter jump · ${primaryModifierLabel}+Enter select · Esc close · ` +
+      `${primaryModifierLabel}+J open${recentText}`;
     return;
   }
 
@@ -1958,6 +2301,26 @@ async function runPaletteSelection() {
   } catch (error) {
     showToast(error.message || String(error), "error");
   }
+}
+
+async function runPaletteSelectionBackground() {
+  const picked = paletteState.items[paletteState.selected];
+  if (!picked) return;
+  const supportsBackgroundSelect = picked.type === "session" || picked.type === "window" || picked.type === "pane";
+  if (!supportsBackgroundSelect) {
+    await runPaletteSelection();
+    return;
+  }
+
+  closePalette();
+  const targetSession = String(picked.sessionName || "");
+  if (!targetSession || !byName(targetSession)) return;
+  setSingleSessionSelection(targetSession);
+  const directoryId = matchedDirectoryIdForSession(targetSession);
+  if (directoryId) setSelectedDirectory(directoryId);
+  renderSessions();
+  updateUiState();
+  showToast(`Selected '${targetSession}'`, "success");
 }
 
 async function showSheet(config) {
@@ -2042,38 +2405,123 @@ async function showConfirmSheet(title, text, submitLabel = "Confirm") {
   return Boolean(result && result.ok);
 }
 
-async function createFolderFlow() {
+function hasDirectoryPath(pathValue, ignoreId = "") {
+  const targetPath = normalizePath(pathValue);
+  if (!targetPath) return false;
+  return settings.workingDirectories.some(
+    (entry) => entry.id !== ignoreId && normalizePath(entry.path) === targetPath,
+  );
+}
+
+async function pickWorkingDirectoryPath(defaultPath = "") {
+  const result = await api.app.pickDirectory({ defaultPath: normalizePath(defaultPath) || "" });
+  if (!result || result.canceled) return "";
+  if (!result.ok) {
+    throw new Error(result.message || "Could not open directory picker");
+  }
+  const picked = normalizePath(result.path || "");
+  if (!picked) {
+    throw new Error("Invalid directory selected");
+  }
+  return picked;
+}
+
+async function createWorkingDirectoryFlow() {
   closePalette();
 
-  const submitted = await showSheet({
-    title: "Create Folder",
-    text: "Folder name for grouping sessions in the sidebar.",
-    submitLabel: "Create",
-    withInput: true,
-    value: "",
-    placeholder: "Project A",
-    validate: (raw) => (String(raw || "").trim() ? "" : "Folder name is required."),
-  });
-
-  if (!submitted || !submitted.ok) return;
-
-  const name = String(submitted.value || "").trim();
-  if (!name) return;
-
-  if (settings.folders.some((folder) => folder.name.toLowerCase() === name.toLowerCase())) {
-    showToast(`Folder '${name}' already exists`, "error");
+  const pathValue = await pickWorkingDirectoryPath("");
+  if (!pathValue) return;
+  if (hasDirectoryPath(pathValue)) {
+    showToast(`Directory already added: ${pathValue}`, "error");
     return;
   }
+  const name = directoryDisplayName(pathValue);
 
-  const folder = {
-    id: nextFolderId(name),
+  const entry = {
+    id: nextWorkingDirectoryId(name),
     name,
+    path: pathValue,
   };
 
-  settings.folders = [...settings.folders, folder];
+  settings.workingDirectories = normalizeWorkingDirectories([...settings.workingDirectories, entry]);
+  settings.directoryLastActiveSession = normalizedDirectoryLastActiveMap(settings.directoryLastActiveSession);
+  setSelectedDirectory(entry.id);
   scheduleSettingsWrite();
   renderSessions();
-  showToast(`Created folder '${name}'`, "success");
+  showToast(`Added directory '${name}'`, "success");
+}
+
+async function removeWorkingDirectoryFlow(entry) {
+  if (!entry?.id) return;
+  const current = directoryById(entry.id);
+  if (!current) return;
+  closePalette();
+
+  const ok = await showConfirmSheet(
+    "Remove Working Directory",
+    `Remove '${current.name}' from the sidebar? Running sessions will stay under Unassigned.`,
+    "Remove",
+  );
+  if (!ok) return;
+
+  settings.workingDirectories = settings.workingDirectories.filter((item) => item.id !== current.id);
+  settings.collapsedDirectories = settings.collapsedDirectories.filter((id) => id !== current.id);
+  const normalizedPath = normalizePath(current.path);
+  if (normalizedPath) {
+    delete settings.directoryLastActiveSession[normalizedPath];
+  }
+  if (selectedDirectoryId === current.id) {
+    selectedDirectoryId = "";
+  }
+  scheduleSettingsWrite();
+  renderSessions();
+  showToast(`Removed directory '${current.name}'`, "success");
+}
+
+async function createSessionForDirectoryFlow(entry, options = {}) {
+  const target = directoryById(entry?.id || "");
+  if (!target) return;
+  setSelectedDirectory(target.id);
+  closePalette();
+  const startCodex = Boolean(options.startCodex);
+
+  let createdName = "";
+  let codexFailure = "";
+  await runBusy("Creating", async () => {
+    const created = await api.tmux.createSession({
+      cwd: target.path,
+    });
+    if (!created || !created.session) {
+      throw new Error("Could not create session");
+    }
+
+    createdName = created.session;
+    markSessionRecent(createdName);
+    await refreshSessions();
+    setSingleSessionSelection(createdName);
+    await openSession(createdName);
+
+    if (startCodex) {
+      const codexStart = await api.tmux.sendKeys({
+        session: createdName,
+        command: "codex",
+        enter: true,
+      });
+      if (!codexStart || codexStart.ok === false) {
+        codexFailure = String(codexStart?.message || "command failed");
+      }
+    }
+  });
+
+  if (startCodex && codexFailure) {
+    showToast(`Created '${createdName}', but codex failed: ${codexFailure}`, "error");
+    return;
+  }
+  if (startCodex) {
+    showToast(`Created '${createdName}' and started codex`, "success");
+  } else {
+    showToast(`Created '${createdName}'`, "success");
+  }
 }
 
 async function broadcastToSelectedSessionsFlow() {
@@ -2150,51 +2598,6 @@ function togglePinForSelectedSessionsFlow() {
   renderSessions();
   updateUiState();
   if (paletteState.open) renderPalette();
-}
-
-async function moveSelectedSessionsToFolderFlow() {
-  const selected = orderedSelectedSessions();
-  if (selected.length === 0) {
-    showToast("Select sessions first", "error");
-    return;
-  }
-
-  closePalette();
-  const submitted = await showSheet({
-    title: "Move Selected Sessions",
-    text: "Folder name. Leave blank for Ungrouped.",
-    submitLabel: "Move",
-    withInput: true,
-    value: "",
-    placeholder: "Project A",
-    validate: () => "",
-  });
-
-  if (!submitted || !submitted.ok) return;
-  const folderName = String(submitted.value || "").trim();
-
-  let folderId = "";
-  if (folderName) {
-    const existing = settings.folders.find((folder) => folder.name.toLowerCase() === folderName.toLowerCase());
-    if (existing) {
-      folderId = existing.id;
-    } else {
-      folderId = nextFolderId(folderName);
-      settings.folders = [...settings.folders, { id: folderId, name: folderName }];
-    }
-  }
-
-  for (const name of selected) {
-    applySessionFolder(name, folderId);
-  }
-
-  settings.lastSort = "manual";
-  scheduleSettingsWrite();
-  sessions = sortSessions(sessions);
-  renderSessions();
-  updateUiState();
-  if (paletteState.open) renderPalette();
-  showToast(folderId ? `Moved ${selected.length} sessions` : `Ungrouped ${selected.length} sessions`, "success");
 }
 
 async function closeSelectedSessionsFlow() {
@@ -2500,7 +2903,7 @@ async function createSessionFlow(options = {}) {
   if (options.custom) {
     const submitted = await showSheet({
       title: "New Session",
-      text: "Enter a session name. Leave blank to use folder name.",
+      text: "Enter a session name. Leave blank to use directory name.",
       submitLabel: "Create",
       withInput: true,
       value: "",
@@ -2537,12 +2940,18 @@ function dropSessionLocalState(target) {
   if (!target) return;
   delete settings.sessionRecency[target];
   delete settings.sessionActions[target];
+  settings.sessionRestoreSnapshots = normalizeSessionRestoreSnapshots(
+    (settings.sessionRestoreSnapshots || []).filter(
+      (entry) => String(entry?.name || "").trim() !== target,
+    ),
+  );
+  clearSessionFromDirectoryLastActive(target);
   settings.pinnedSessions = settings.pinnedSessions.filter((name) => name !== target);
-  delete settings.sessionFolders[target];
   settings.sessionOrder = settings.sessionOrder.filter((name) => name !== target);
   delete sessionUnreadCounts[target];
   delete sessionActivityFlags[target];
   delete sessionRuntime[target];
+  delete sessionCwdByName[target];
   switcherSessionMeta.delete(target);
   selectedSessions.delete(target);
   if (selectionAnchorSession === target) selectionAnchorSession = "";
@@ -2581,14 +2990,31 @@ function applySessionRenameInSettings(previous, next) {
     settingsChanged = true;
   }
 
-  if (settings.sessionFolders[previous]) {
-    settings.sessionFolders[next] = settings.sessionFolders[previous];
-    delete settings.sessionFolders[previous];
+  if (settings.sessionOrder.includes(previous)) {
+    settings.sessionOrder = settings.sessionOrder.map((name) => (name === previous ? next : name));
     settingsChanged = true;
   }
 
-  if (settings.sessionOrder.includes(previous)) {
-    settings.sessionOrder = settings.sessionOrder.map((name) => (name === previous ? next : name));
+  const renamedRestoreSnapshots = normalizeSessionRestoreSnapshots(
+    (settings.sessionRestoreSnapshots || []).map((entry) => {
+      const sessionName = String(entry?.name || "").trim();
+      if (sessionName !== previous) return entry;
+      return { ...entry, name: next };
+    }),
+  );
+  if (
+    !sessionRestoreSnapshotsEqual(
+      normalizeSessionRestoreSnapshots(settings.sessionRestoreSnapshots || []),
+      renamedRestoreSnapshots,
+    )
+  ) {
+    settings.sessionRestoreSnapshots = renamedRestoreSnapshots;
+    settingsChanged = true;
+  }
+
+  for (const [pathKey, sessionName] of Object.entries(settings.directoryLastActiveSession || {})) {
+    if (sessionName !== previous) continue;
+    settings.directoryLastActiveSession[pathKey] = next;
     settingsChanged = true;
   }
 
@@ -2611,6 +3037,10 @@ function applySessionRenameInSettings(previous, next) {
   if (switcherSessionMeta.has(previous)) {
     switcherSessionMeta.set(next, switcherSessionMeta.get(previous));
     switcherSessionMeta.delete(previous);
+  }
+  if (sessionCwdByName[previous]) {
+    sessionCwdByName[next] = sessionCwdByName[previous];
+    delete sessionCwdByName[previous];
   }
   if (selectedSessions.has(previous)) {
     selectedSessions.delete(previous);
@@ -2814,10 +3244,19 @@ async function tmuxCopyModeFlow(command) {
 
 function cycleSession(direction) {
   if (sessions.length === 0) return;
-  const idx = sessionIndex(activeSession);
+  const ordered = settings.sessionOrder
+    .map((name) => byName(name))
+    .filter(Boolean);
+  for (const session of sessions) {
+    if (!ordered.some((item) => item.name === session.name)) {
+      ordered.push(session);
+    }
+  }
+  if (ordered.length === 0) return;
+  const idx = ordered.findIndex((session) => session.name === activeSession);
   if (idx < 0) return;
-  const next = (idx + direction + sessions.length) % sessions.length;
-  const target = sessions[next];
+  const next = (idx + direction + ordered.length) % ordered.length;
+  const target = ordered[next];
   if (target) {
     openSession(target.name).catch(() => {});
   }
@@ -2914,12 +3353,17 @@ palette.addEventListener("pointerdown", (event) => {
 });
 
 dockNewBtn.addEventListener("click", () => {
-  openPalette("new");
+  openPalette("switch");
 });
 
 dockNewBtn.addEventListener("contextmenu", (event) => {
   event.preventDefault();
-  createSessionFlow({ custom: true }).catch((error) => {
+  openPalette("new");
+});
+
+dockCloseBtn.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
+  runSessionQuickActionFlow(activeSession, "restart").catch((error) => {
     showToast(error.message || String(error), "error");
   });
 });
@@ -2933,14 +3377,6 @@ dockCloseBtn.addEventListener("click", () => {
 dockPaletteBtn.addEventListener("click", () => {
   openPalette("all");
 });
-
-if (newFolderBtn) {
-  newFolderBtn.addEventListener("click", () => {
-    createFolderFlow().catch((error) => {
-      showToast(error.message || String(error), "error");
-    });
-  });
-}
 
 sheetCancelBtn.addEventListener("click", () => {
   closeSheet({ ok: false });
@@ -3023,14 +3459,18 @@ window.addEventListener("keydown", async (event) => {
 
     if (event.key === "Enter") {
       event.preventDefault();
-      await runPaletteSelection();
+      if (cmdOrCtrl && paletteState.mode === "switch") {
+        await runPaletteSelectionBackground();
+      } else {
+        await runPaletteSelection();
+      }
       return;
     }
   }
 
   if (cmdOrCtrl && event.key.toLowerCase() === "k") {
     event.preventDefault();
-    openPalette("switch");
+    focusSearch();
     return;
   }
 
@@ -3099,15 +3539,23 @@ async function loadSettings() {
       ? [...new Set(loaded.pinnedSessions.map((item) => String(item || "").trim()).filter(Boolean))]
       : [];
     const sessionActions = normalizeSessionActionsMap(loaded?.sessionActions);
-    const folders = normalizeFolders(loaded?.folders);
-    const folderIds = new Set(folders.map((folder) => folder.id));
-    const sessionFolders = {};
-    if (loaded?.sessionFolders && typeof loaded.sessionFolders === "object") {
-      for (const [sessionName, folderIdRaw] of Object.entries(loaded.sessionFolders)) {
-        const session = String(sessionName || "").trim();
-        const folderId = toSlug(folderIdRaw || "");
-        if (!session || !folderId || !folderIds.has(folderId)) continue;
-        sessionFolders[session] = folderId;
+    const legacyDirs = Array.isArray(loaded?.folders)
+      ? loaded.folders.map((entry) => ({
+          id: entry?.id,
+          name: entry?.name,
+          path: entry?.path,
+        }))
+      : [];
+    const workingDirectories = normalizeWorkingDirectories(loaded?.workingDirectories || legacyDirs);
+    const directoryIds = new Set(workingDirectories.map((entry) => entry.id));
+    const directoryPaths = new Set(workingDirectories.map((entry) => normalizePath(entry.path)).filter(Boolean));
+    const safeDirectoryLastActive = {};
+    if (loaded?.directoryLastActiveSession && typeof loaded.directoryLastActiveSession === "object") {
+      for (const [rawPath, rawSession] of Object.entries(loaded.directoryLastActiveSession)) {
+        const pathKey = normalizePath(rawPath || "");
+        const sessionName = String(rawSession || "").trim();
+        if (!pathKey || !sessionName || !directoryPaths.has(pathKey)) continue;
+        safeDirectoryLastActive[pathKey] = sessionName;
       }
     }
 
@@ -3115,19 +3563,27 @@ async function loadSettings() {
       ...defaultSettings,
       ...loaded,
       pinnedSessions,
-      folders,
-      sessionFolders,
+      workingDirectories,
+      directoryLastActiveSession: safeDirectoryLastActive,
+      sessionRestoreSnapshots: normalizeSessionRestoreSnapshots(loaded?.sessionRestoreSnapshots),
       sessionOrder: Array.isArray(loaded?.sessionOrder)
         ? [...new Set(loaded.sessionOrder.map((name) => String(name || "").trim()).filter(Boolean))]
         : [],
-      collapsedFolders: Array.isArray(loaded?.collapsedFolders)
-        ? [...new Set(loaded.collapsedFolders.map((id) => toSlug(id || "")).filter((id) => folderIds.has(id)))]
+      collapsedDirectories: Array.isArray(loaded?.collapsedDirectories || loaded?.collapsedFolders)
+        ? [
+            ...new Set(
+              (loaded.collapsedDirectories || loaded.collapsedFolders)
+                .map((id) => toSlug(id || ""))
+                .filter((id) => directoryIds.has(id)),
+            ),
+          ]
         : [],
       presets: normalizePresets(loaded?.presets),
       sessionRecency: {
         ...defaultSettings.sessionRecency,
         ...safeRecency,
       },
+      lastSort: loaded?.lastSort === "name" ? "name" : "manual",
       sessionActions,
     };
   } catch {
@@ -3139,6 +3595,23 @@ async function init() {
   await loadSettings();
   setMode("Normal");
   updateUiState();
+
+  if (!startupRestoreAttempted) {
+    startupRestoreAttempted = true;
+    try {
+      const existing = await api.tmux.sessions();
+      if (Array.isArray(existing) && existing.length === 0) {
+        const restored = await restoreSessionsFromSettings();
+        if (restored.restored > 0) {
+          showToast(`Restored ${restored.restored} session${restored.restored === 1 ? "" : "s"}`, "success");
+        } else if (restored.failed > 0) {
+          showToast("Could not restore previous sessions", "error");
+        }
+      }
+    } catch {
+      // Ignore startup restore errors and continue with normal refresh.
+    }
+  }
 
   setInterval(() => {
     refreshSessions().catch(() => {});

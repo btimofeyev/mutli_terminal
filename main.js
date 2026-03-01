@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, clipboard, Menu } = require("electron");
+const { app, BrowserWindow, ipcMain, clipboard, Menu, dialog } = require("electron");
 const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
@@ -10,11 +10,12 @@ const ptys = new Map();
 const defaultSettings = {
   pinnedSessions: [],
   presets: [],
-  folders: [],
-  sessionFolders: {},
+  workingDirectories: [],
+  directoryLastActiveSession: {},
+  sessionRestoreSnapshots: [],
   sessionOrder: [],
-  collapsedFolders: [],
-  lastSort: "recent",
+  collapsedDirectories: [],
+  lastSort: "manual",
   sessionRecency: {},
   sessionActions: {},
 };
@@ -23,6 +24,93 @@ function slugify(value) {
   const raw = (value || "tmux").toLowerCase();
   const cleaned = raw.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   return cleaned || "tmux";
+}
+
+function normalizePath(value) {
+  let clean = String(value || "").trim();
+  if (!clean) return "";
+  clean = clean.replace(/\/+/g, "/");
+  if (!clean.startsWith("/")) return "";
+  if (clean.length > 1) clean = clean.replace(/\/+$/, "");
+  return clean || "/";
+}
+
+function pathDisplayName(dirPath) {
+  if (!dirPath || dirPath === "/") return "/";
+  const base = path.basename(dirPath);
+  return base || dirPath;
+}
+
+function normalizeWorkingDirectories(items) {
+  if (!Array.isArray(items)) return [];
+  const byPath = new Set();
+  const byId = new Set();
+  const output = [];
+
+  for (const entry of items) {
+    const dirPath = normalizePath(entry?.path || "");
+    if (!dirPath || byPath.has(dirPath)) continue;
+
+    const rawName = String(entry?.name || "").trim();
+    const name = rawName || pathDisplayName(dirPath);
+    const baseId = slugify(entry?.id || name || dirPath);
+    if (!baseId) continue;
+
+    let id = baseId;
+    let idx = 2;
+    while (byId.has(id)) {
+      id = `${baseId}-${idx}`;
+      idx += 1;
+    }
+
+    byPath.add(dirPath);
+    byId.add(id);
+    output.push({ id, name, path: dirPath });
+  }
+
+  return output;
+}
+
+function normalizeCollapsedDirectories(items, validIds) {
+  if (!Array.isArray(items)) return [];
+  return [...new Set(items.map((id) => slugify(id || "")).filter((id) => validIds.has(id)))];
+}
+
+function normalizeDirectoryLastActiveSession(rawMap, workingDirectories) {
+  const output = {};
+  if (!rawMap || typeof rawMap !== "object") return output;
+
+  const validPaths = new Set(
+    Array.isArray(workingDirectories)
+      ? workingDirectories.map((entry) => normalizePath(entry?.path || "")).filter(Boolean)
+      : [],
+  );
+
+  for (const [rawPath, rawSession] of Object.entries(rawMap)) {
+    const pathKey = normalizePath(rawPath || "");
+    const sessionName = String(rawSession || "").trim();
+    if (!pathKey || !sessionName) continue;
+    if (validPaths.size > 0 && !validPaths.has(pathKey)) continue;
+    output[pathKey] = sessionName;
+  }
+
+  return output;
+}
+
+function normalizeSessionRestoreSnapshots(items) {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set();
+  const output = [];
+
+  for (const entry of items) {
+    const name = String(entry?.name || "").trim();
+    if (!name || seen.has(name)) continue;
+    const cwd = normalizePath(entry?.cwd || "");
+    seen.add(name);
+    output.push({ name, cwd });
+  }
+
+  return output;
 }
 
 function runTmux(args, options = {}) {
@@ -84,30 +172,17 @@ async function readSettings() {
     const file = settingsFilePath();
     const raw = await fs.readFile(file, "utf8");
     const parsed = JSON.parse(raw);
-    const folders = Array.isArray(parsed?.folders)
-      ? parsed.folders
-          .map((folder) => ({
-            id: slugify(folder?.id || folder?.name || ""),
-            name: String(folder?.name || "").trim(),
-          }))
-          .filter((folder) => folder.id && folder.name)
+    const legacyDirs = Array.isArray(parsed?.folders)
+      ? parsed.folders.map((entry) => ({
+          id: entry?.id,
+          name: entry?.name,
+          path: entry?.path,
+        }))
       : [];
-
-    const folderIds = new Set(folders.map((folder) => folder.id));
-
-    const sessionFolders = {};
-    if (parsed?.sessionFolders && typeof parsed.sessionFolders === "object") {
-      for (const [sessionName, folderIdRaw] of Object.entries(parsed.sessionFolders)) {
-        const session = String(sessionName || "").trim();
-        const folderId = slugify(folderIdRaw || "");
-        if (!session || !folderId || !folderIds.has(folderId)) continue;
-        sessionFolders[session] = folderId;
-      }
-    }
+    const workingDirectories = normalizeWorkingDirectories(parsed?.workingDirectories || legacyDirs);
+    const directoryIds = new Set(workingDirectories.map((entry) => entry.id));
 
     return {
-      ...defaultSettings,
-      ...parsed,
       pinnedSessions: Array.isArray(parsed?.pinnedSessions)
         ? [...new Set(parsed.pinnedSessions.map((name) => String(name || "").trim()).filter(Boolean))]
         : [],
@@ -124,15 +199,20 @@ async function readSettings() {
             }))
             .filter((preset) => preset.id && preset.name && preset.cwd)
         : [],
-      folders,
-      sessionFolders,
+      workingDirectories,
+      sessionRestoreSnapshots: normalizeSessionRestoreSnapshots(parsed?.sessionRestoreSnapshots),
       sessionOrder: Array.isArray(parsed?.sessionOrder)
         ? [...new Set(parsed.sessionOrder.map((name) => String(name || "").trim()).filter(Boolean))]
         : [],
-      collapsedFolders: Array.isArray(parsed?.collapsedFolders)
-        ? [...new Set(parsed.collapsedFolders.map((id) => slugify(id || "")).filter((id) => folderIds.has(id)))]
-        : [],
-      lastSort: parsed?.lastSort === "name" || parsed?.lastSort === "manual" ? parsed.lastSort : "recent",
+      directoryLastActiveSession: normalizeDirectoryLastActiveSession(
+        parsed?.directoryLastActiveSession,
+        workingDirectories,
+      ),
+      collapsedDirectories: normalizeCollapsedDirectories(
+        parsed?.collapsedDirectories || parsed?.collapsedFolders,
+        directoryIds,
+      ),
+      lastSort: parsed?.lastSort === "name" ? "name" : "manual",
       sessionRecency: parsed?.sessionRecency && typeof parsed.sessionRecency === "object"
         ? parsed.sessionRecency
         : {},
@@ -149,26 +229,8 @@ async function writeSettings(next) {
     ...defaultSettings,
     ...(next || {}),
   };
-
-  const folders = Array.isArray(merged.folders)
-    ? merged.folders
-        .map((folder) => ({
-          id: slugify(folder?.id || folder?.name || ""),
-          name: String(folder?.name || "").trim(),
-        }))
-        .filter((folder) => folder.id && folder.name)
-    : [];
-  const folderIds = new Set(folders.map((folder) => folder.id));
-
-  const sessionFolders = {};
-  if (merged.sessionFolders && typeof merged.sessionFolders === "object") {
-    for (const [sessionName, folderIdRaw] of Object.entries(merged.sessionFolders)) {
-      const session = String(sessionName || "").trim();
-      const folderId = slugify(folderIdRaw || "");
-      if (!session || !folderId || !folderIds.has(folderId)) continue;
-      sessionFolders[session] = folderId;
-    }
-  }
+  const workingDirectories = normalizeWorkingDirectories(merged.workingDirectories);
+  const directoryIds = new Set(workingDirectories.map((entry) => entry.id));
 
   const safe = {
     pinnedSessions: Array.isArray(merged.pinnedSessions)
@@ -184,18 +246,23 @@ async function writeSettings(next) {
             startupCommands: Array.isArray(preset?.startupCommands)
               ? preset.startupCommands.map((line) => String(line || "").trim()).filter(Boolean)
               : [],
-          }))
-          .filter((preset) => preset.id && preset.name && preset.cwd)
+            }))
+            .filter((preset) => preset.id && preset.name && preset.cwd)
       : [],
-    folders,
-    sessionFolders,
+    workingDirectories,
+    sessionRestoreSnapshots: normalizeSessionRestoreSnapshots(merged.sessionRestoreSnapshots),
     sessionOrder: Array.isArray(merged.sessionOrder)
       ? [...new Set(merged.sessionOrder.map((name) => String(name || "").trim()).filter(Boolean))]
       : [],
-    collapsedFolders: Array.isArray(merged.collapsedFolders)
-      ? [...new Set(merged.collapsedFolders.map((id) => slugify(id || "")).filter((id) => folderIds.has(id)))]
-      : [],
-    lastSort: merged.lastSort === "name" || merged.lastSort === "manual" ? merged.lastSort : "recent",
+    directoryLastActiveSession: normalizeDirectoryLastActiveSession(
+      merged.directoryLastActiveSession,
+      workingDirectories,
+    ),
+    collapsedDirectories: normalizeCollapsedDirectories(
+      merged.collapsedDirectories || merged.collapsedFolders,
+      directoryIds,
+    ),
+    lastSort: merged.lastSort === "name" ? "name" : "manual",
     sessionRecency: merged.sessionRecency && typeof merged.sessionRecency === "object"
       ? merged.sessionRecency
       : {},
@@ -222,7 +289,10 @@ function parseSessions(text) {
         created: Number(created || 0),
       };
     })
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort((a, b) => {
+      if (a.created !== b.created) return a.created - b.created;
+      return a.name.localeCompare(b.name);
+    });
 }
 
 function parseWindows(text) {
@@ -460,6 +530,33 @@ ipcMain.handle("app:clipboard:write", async (_event, payload = {}) => {
   }
 });
 
+ipcMain.handle("app:pick-directory", async (event, payload = {}) => {
+  const win = BrowserWindow.fromWebContents(event.sender) || null;
+  const defaultPath = normalizePath(payload.defaultPath || "") || undefined;
+  try {
+    const result = await dialog.showOpenDialog(win || undefined, {
+      title: "Select Working Directory",
+      properties: ["openDirectory"],
+      defaultPath,
+    });
+    if (result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
+      return { ok: false, canceled: true, path: "" };
+    }
+    const picked = normalizePath(result.filePaths[0] || "");
+    if (!picked) {
+      return { ok: false, canceled: false, message: "Invalid directory selected", path: "" };
+    }
+    return { ok: true, canceled: false, path: picked };
+  } catch (error) {
+    return {
+      ok: false,
+      canceled: false,
+      message: String(error?.message || error || "directory picker failed"),
+      path: "",
+    };
+  }
+});
+
 ipcMain.handle("ui:session-context-menu", async (event, payload = {}) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   const sessionName = String(payload.sessionName || "").trim();
@@ -468,21 +565,12 @@ ipcMain.handle("ui:session-context-menu", async (event, payload = {}) => {
   }
 
   const pinned = Boolean(payload.pinned);
-  const currentFolderId = slugify(payload.currentFolderId || "");
   const quickActions = payload.quickActions && typeof payload.quickActions === "object"
     ? payload.quickActions
     : {};
   const hasStartAction = Boolean(quickActions.start);
   const hasStopAction = Boolean(quickActions.stop);
   const hasRestartAction = Boolean(quickActions.restart);
-  const folders = Array.isArray(payload.folders)
-    ? payload.folders
-        .map((folder) => ({
-          id: slugify(folder?.id || folder?.name || ""),
-          name: String(folder?.name || "").trim(),
-        }))
-        .filter((folder) => folder.id && folder.name)
-    : [];
 
   return new Promise((resolve) => {
     let settled = false;
@@ -491,21 +579,6 @@ ipcMain.handle("ui:session-context-menu", async (event, payload = {}) => {
       settled = true;
       resolve(result);
     };
-
-    const moveSubmenu = [
-      {
-        label: "Ungrouped",
-        type: "radio",
-        checked: !currentFolderId,
-        click: () => finish({ action: "move-folder", folderId: "" }),
-      },
-      ...folders.map((folder) => ({
-        label: folder.name,
-        type: "radio",
-        checked: folder.id === currentFolderId,
-        click: () => finish({ action: "move-folder", folderId: folder.id }),
-      })),
-    ];
 
     const menu = Menu.buildFromTemplate([
       {
@@ -535,10 +608,6 @@ ipcMain.handle("ui:session-context-menu", async (event, payload = {}) => {
       {
         label: pinned ? "Unpin Session" : "Pin Session",
         click: () => finish({ action: "toggle-pin" }),
-      },
-      {
-        label: "Move to Folder",
-        submenu: moveSubmenu,
       },
       { type: "separator" },
       {

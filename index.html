@@ -25,9 +25,8 @@
         <aside class="sidebar">
           <div class="sidebar-main">
             <div class="sidebar-header">
-              <h2>Sessions</h2>
+              <h2>Directories</h2>
               <div class="sidebar-header-actions">
-                <button id="newFolderBtn" class="folder-btn" title="Create folder">+ Folder</button>
                 <span class="count-pill" id="sessionCount">0</span>
               </div>
             </div>
@@ -35,17 +34,17 @@
               id="sessionSearch"
               class="search"
               type="text"
-              placeholder="Search sessions"
-              aria-label="Search sessions"
+              placeholder="Search directories or sessions"
+              aria-label="Search directories or sessions"
             />
             <div id="sessionList" class="session-list"></div>
           </div>
 
           <div class="sidebar-dock no-drag">
             <div class="dock-row">
-              <button class="dock-btn" id="dockNewBtn" title="New session">New</button>
-              <button class="dock-btn" id="dockCloseBtn" title="Close active session">Close</button>
-              <button class="dock-btn palette" id="dockPaletteBtn" title="Open command palette">Palette</button>
+              <button class="dock-btn" id="dockNewBtn" title="Open quick switcher">Switch</button>
+              <button class="dock-btn" id="dockCloseBtn" title="Close active session (right-click to restart action)">Close</button>
+              <button class="dock-btn palette" id="dockPaletteBtn" title="Open actions palette">Actions</button>
             </div>
           </div>
         </aside>

@@ -2,17 +2,18 @@
 
 Linux desktop chrome for managing tmux sessions with:
 
-- Left session sidebar with search
+- Left working-directory sidebar with search
 - Pin/unpin sessions so important ones stay on top
 - One-click close buttons for sessions
 - Top window tabs per session
 - Embedded terminal pane (xterm + node-pty) attached to tmux
 - Reset active window layout to remove accidental split panes
-- New sessions auto-name from the active session's current folder
+- Directory-scoped session creation (`dirname`, `dirname-2`, ...)
 - Workspace presets (save cwd + optional startup command)
 - Per-session quick actions (`Start` / `Restart` / `Stop`) with editable command lists
 - Global quick switcher across sessions, windows, and panes
-- Session folders with drag-and-drop organization
+- Managed working directories with `Unassigned Sessions` fallback
+- Per-directory session launch with automatic `codex` start
 - Auto-copy on text selection (`Shift+drag` or mouse-select copies immediately)
 - Quick copy/paste (`Ctrl+Shift+C/V`)
 - Quick session cycling
@@ -57,8 +58,8 @@ cd ~/tmux-chrome
 - `Ctrl + Shift + P`: open command palette
 - `Ctrl + J`: open global switcher (sessions/windows/panes)
 - `Alt + Shift + Left/Right`: previous/next session
-- `+ Folder` button: create a session folder
-- Drag session rows: reorder or move between folders
+- `Add Working Directory` action in palette: pick a folder and auto-name from its final path segment
+- Directory row actions: create shell session (`+`), create codex session (`C`), remove (`×`)
 - Pin button (`★`) beside a session: pin/unpin
 - `F2`: rename active session
 - `Delete`: kill active session
