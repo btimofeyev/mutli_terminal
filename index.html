@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tmux Chrome</title>
+    <link rel="stylesheet" href="./node_modules/@xterm/xterm/css/xterm.css" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="titlebar drag-region">
+        <div class="title-group">
+          <span class="title-label">Tmux Chrome</span>
+          <span class="title-sub" id="sessionLabel">No Session</span>
+        </div>
+        <div class="title-actions no-drag">
+          <button class="win-btn" id="minimizeBtn" aria-label="Minimize">—</button>
+          <button class="win-btn" id="maximizeBtn" aria-label="Maximize">□</button>
+          <button class="win-btn close" id="closeBtn" aria-label="Close">×</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <aside class="sidebar">
+          <div class="sidebar-main">
+            <div class="sidebar-header">
+              <h2>Sessions</h2>
+              <div class="sidebar-header-actions">
+                <button id="newFolderBtn" class="folder-btn" title="Create folder">+ Folder</button>
+                <span class="count-pill" id="sessionCount">0</span>
+              </div>
+            </div>
+            <input
+              id="sessionSearch"
+              class="search"
+              type="text"
+              placeholder="Search sessions"
+              aria-label="Search sessions"
+            />
+            <div id="sessionList" class="session-list"></div>
+          </div>
+
+          <div class="sidebar-dock no-drag">
+            <div class="dock-row">
+              <button class="dock-btn" id="dockNewBtn" title="New session">New</button>
+              <button class="dock-btn" id="dockCloseBtn" title="Close active session">Close</button>
+              <button class="dock-btn palette" id="dockPaletteBtn" title="Open command palette">Palette</button>
+            </div>
+          </div>
+        </aside>
+        <div class="content-divider" aria-hidden="true"></div>
+
+        <section class="workspace">
+          <nav id="windowTabs" class="tabs"></nav>
+          <section class="terminal-wrap">
+            <div id="terminal"></div>
+          </section>
+          <footer class="statusline">
+            <span id="statusLeft"></span>
+            <span id="statusRight">Ready</span>
+          </footer>
+        </section>
+      </main>
+    </div>
+
+    <section id="palette" class="palette-overlay no-drag" hidden>
+      <div class="palette-panel">
+        <input
+          id="paletteInput"
+          class="palette-input"
+          type="text"
+          placeholder="Run action or switch session..."
+          aria-label="Command palette"
+        />
+        <div id="paletteList" class="palette-list"></div>
+        <div id="paletteHint" class="palette-hint">
+          Enter run · Up/Down move · Esc close
+        </div>
+      </div>
+    </section>
+
+    <section id="sheetOverlay" class="sheet-overlay no-drag" hidden>
+      <div class="sheet-panel">
+        <h3 id="sheetTitle" class="sheet-title">Dialog</h3>
+        <p id="sheetText" class="sheet-text"></p>
+        <form id="sheetForm" class="sheet-form">
+          <input id="sheetInput" class="sheet-input" type="text" />
+          <div class="sheet-actions">
+            <button id="sheetCancelBtn" type="button" class="sheet-btn">Cancel</button>
+            <button id="sheetSubmitBtn" type="submit" class="sheet-btn primary">OK</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <div id="toastRoot" class="toast-root no-drag" aria-live="polite"></div>
+
+    <script src="./renderer.js" type="module"></script>
+  </body>
+</html>

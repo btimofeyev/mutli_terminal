@@ -1,0 +1,861 @@
+const { app, BrowserWindow, ipcMain, clipboard, Menu } = require("electron");
+const path = require("node:path");
+const os = require("node:os");
+const crypto = require("node:crypto");
+const fs = require("node:fs/promises");
+const { execFile } = require("node:child_process");
+const pty = require("node-pty");
+
+const ptys = new Map();
+const defaultSettings = {
+  pinnedSessions: [],
+  presets: [],
+  folders: [],
+  sessionFolders: {},
+  sessionOrder: [],
+  collapsedFolders: [],
+  lastSort: "recent",
+  sessionRecency: {},
+  sessionActions: {},
+};
+
+function slugify(value) {
+  const raw = (value || "tmux").toLowerCase();
+  const cleaned = raw.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return cleaned || "tmux";
+}
+
+function runTmux(args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile("tmux", args, { encoding: "utf8" }, (error, stdout, stderr) => {
+      if (error && !options.allowError) {
+        reject(new Error((stderr || error.message || "").trim()));
+        return;
+      }
+      resolve((stdout || "").trim());
+    });
+  });
+}
+
+function isValidSessionName(name) {
+  return typeof name === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name);
+}
+
+function normalizeCommandList(lines) {
+  if (!Array.isArray(lines)) return [];
+  return lines.map((line) => String(line || "").trim()).filter(Boolean);
+}
+
+function normalizeSessionAction(raw) {
+  const startCommands = normalizeCommandList(raw?.startCommands);
+  const stopCommands = normalizeCommandList(raw?.stopCommands);
+  const restartCommands = normalizeCommandList(raw?.restartCommands);
+  if (startCommands.length === 0 && stopCommands.length === 0 && restartCommands.length === 0) {
+    return null;
+  }
+  return {
+    startCommands,
+    stopCommands,
+    restartCommands,
+  };
+}
+
+function normalizeSessionActionsMap(rawMap) {
+  const output = {};
+  if (!rawMap || typeof rawMap !== "object") return output;
+
+  for (const [sessionName, rawAction] of Object.entries(rawMap)) {
+    const session = String(sessionName || "").trim();
+    if (!session) continue;
+    const action = normalizeSessionAction(rawAction);
+    if (!action) continue;
+    output[session] = action;
+  }
+
+  return output;
+}
+
+function settingsFilePath() {
+  return path.join(app.getPath("userData"), "tmux-chrome.settings.json");
+}
+
+async function readSettings() {
+  try {
+    const file = settingsFilePath();
+    const raw = await fs.readFile(file, "utf8");
+    const parsed = JSON.parse(raw);
+    const folders = Array.isArray(parsed?.folders)
+      ? parsed.folders
+          .map((folder) => ({
+            id: slugify(folder?.id || folder?.name || ""),
+            name: String(folder?.name || "").trim(),
+          }))
+          .filter((folder) => folder.id && folder.name)
+      : [];
+
+    const folderIds = new Set(folders.map((folder) => folder.id));
+
+    const sessionFolders = {};
+    if (parsed?.sessionFolders && typeof parsed.sessionFolders === "object") {
+      for (const [sessionName, folderIdRaw] of Object.entries(parsed.sessionFolders)) {
+        const session = String(sessionName || "").trim();
+        const folderId = slugify(folderIdRaw || "");
+        if (!session || !folderId || !folderIds.has(folderId)) continue;
+        sessionFolders[session] = folderId;
+      }
+    }
+
+    return {
+      ...defaultSettings,
+      ...parsed,
+      pinnedSessions: Array.isArray(parsed?.pinnedSessions)
+        ? [...new Set(parsed.pinnedSessions.map((name) => String(name || "").trim()).filter(Boolean))]
+        : [],
+      presets: Array.isArray(parsed?.presets)
+        ? parsed.presets
+            .map((preset) => ({
+              id: String(preset?.id || "").trim(),
+              name: String(preset?.name || "").trim(),
+              cwd: String(preset?.cwd || "").trim(),
+              sessionName: String(preset?.sessionName || "").trim(),
+              startupCommands: Array.isArray(preset?.startupCommands)
+                ? preset.startupCommands.map((line) => String(line || "").trim()).filter(Boolean)
+                : [],
+            }))
+            .filter((preset) => preset.id && preset.name && preset.cwd)
+        : [],
+      folders,
+      sessionFolders,
+      sessionOrder: Array.isArray(parsed?.sessionOrder)
+        ? [...new Set(parsed.sessionOrder.map((name) => String(name || "").trim()).filter(Boolean))]
+        : [],
+      collapsedFolders: Array.isArray(parsed?.collapsedFolders)
+        ? [...new Set(parsed.collapsedFolders.map((id) => slugify(id || "")).filter((id) => folderIds.has(id)))]
+        : [],
+      lastSort: parsed?.lastSort === "name" || parsed?.lastSort === "manual" ? parsed.lastSort : "recent",
+      sessionRecency: parsed?.sessionRecency && typeof parsed.sessionRecency === "object"
+        ? parsed.sessionRecency
+        : {},
+      sessionActions: normalizeSessionActionsMap(parsed?.sessionActions),
+    };
+  } catch {
+    return { ...defaultSettings };
+  }
+}
+
+async function writeSettings(next) {
+  const file = settingsFilePath();
+  const merged = {
+    ...defaultSettings,
+    ...(next || {}),
+  };
+
+  const folders = Array.isArray(merged.folders)
+    ? merged.folders
+        .map((folder) => ({
+          id: slugify(folder?.id || folder?.name || ""),
+          name: String(folder?.name || "").trim(),
+        }))
+        .filter((folder) => folder.id && folder.name)
+    : [];
+  const folderIds = new Set(folders.map((folder) => folder.id));
+
+  const sessionFolders = {};
+  if (merged.sessionFolders && typeof merged.sessionFolders === "object") {
+    for (const [sessionName, folderIdRaw] of Object.entries(merged.sessionFolders)) {
+      const session = String(sessionName || "").trim();
+      const folderId = slugify(folderIdRaw || "");
+      if (!session || !folderId || !folderIds.has(folderId)) continue;
+      sessionFolders[session] = folderId;
+    }
+  }
+
+  const safe = {
+    pinnedSessions: Array.isArray(merged.pinnedSessions)
+      ? [...new Set(merged.pinnedSessions.map((name) => String(name || "").trim()).filter(Boolean))]
+      : [],
+    presets: Array.isArray(merged.presets)
+      ? merged.presets
+          .map((preset) => ({
+            id: String(preset?.id || "").trim(),
+            name: String(preset?.name || "").trim(),
+            cwd: String(preset?.cwd || "").trim(),
+            sessionName: String(preset?.sessionName || "").trim(),
+            startupCommands: Array.isArray(preset?.startupCommands)
+              ? preset.startupCommands.map((line) => String(line || "").trim()).filter(Boolean)
+              : [],
+          }))
+          .filter((preset) => preset.id && preset.name && preset.cwd)
+      : [],
+    folders,
+    sessionFolders,
+    sessionOrder: Array.isArray(merged.sessionOrder)
+      ? [...new Set(merged.sessionOrder.map((name) => String(name || "").trim()).filter(Boolean))]
+      : [],
+    collapsedFolders: Array.isArray(merged.collapsedFolders)
+      ? [...new Set(merged.collapsedFolders.map((id) => slugify(id || "")).filter((id) => folderIds.has(id)))]
+      : [],
+    lastSort: merged.lastSort === "name" || merged.lastSort === "manual" ? merged.lastSort : "recent",
+    sessionRecency: merged.sessionRecency && typeof merged.sessionRecency === "object"
+      ? merged.sessionRecency
+      : {},
+    sessionActions: normalizeSessionActionsMap(merged.sessionActions),
+  };
+
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, JSON.stringify(safe, null, 2));
+  return safe;
+}
+
+function parseSessions(text) {
+  if (!text) return [];
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [name, windows, attached, created] = line.split("\t");
+      return {
+        name,
+        windows: Number(windows || 0),
+        attached: attached === "1",
+        created: Number(created || 0),
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function parseWindows(text) {
+  if (!text) return [];
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [index, name, active, panes] = line.split("\t");
+      return {
+        index: Number(index || 0),
+        name: name || "",
+        active: active === "1",
+        panes: Number(panes || 0),
+      };
+    })
+    .sort((a, b) => a.index - b.index);
+}
+
+function parseAllWindows(text) {
+  if (!text) return [];
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [session, index, name, active, panes, activity] = line.split("\t");
+      return {
+        session: session || "",
+        index: Number(index || 0),
+        name: name || "",
+        active: active === "1",
+        panes: Number(panes || 0),
+        activity: activity === "1",
+      };
+    })
+    .sort((a, b) => {
+      const bySession = a.session.localeCompare(b.session);
+      if (bySession !== 0) return bySession;
+      return a.index - b.index;
+    });
+}
+
+function parsePanes(text) {
+  if (!text) return [];
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [session, windowIndex, windowName, paneIndex, paneId, active, command, cwd] =
+        line.split("\t");
+      return {
+        session: session || "",
+        windowIndex: Number(windowIndex || 0),
+        windowName: windowName || "",
+        paneIndex: Number(paneIndex || 0),
+        paneId: paneId || "",
+        active: active === "1",
+        command: command || "",
+        cwd: cwd || "",
+      };
+    })
+    .sort((a, b) => {
+      const bySession = a.session.localeCompare(b.session);
+      if (bySession !== 0) return bySession;
+      if (a.windowIndex !== b.windowIndex) return a.windowIndex - b.windowIndex;
+      return a.paneIndex - b.paneIndex;
+    });
+}
+
+async function listSessions() {
+  const out = await runTmux(
+    [
+      "list-sessions",
+      "-F",
+      "#{session_name}\t#{session_windows}\t#{?session_attached,1,0}\t#{session_created}",
+    ],
+    { allowError: true },
+  );
+  return parseSessions(out);
+}
+
+async function sessionExists(name) {
+  if (!name) return false;
+  try {
+    await runTmux(["has-session", "-t", name]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function uniqueSessionName(base) {
+  const sessions = await listSessions();
+  const existing = new Set(sessions.map((s) => s.name));
+  if (!existing.has(base)) return base;
+  let idx = 2;
+  while (existing.has(`${base}-${idx}`)) idx += 1;
+  return `${base}-${idx}`;
+}
+
+async function ensureSession(nameHint, cwdHint) {
+  const cwd = cwdHint || os.homedir();
+  const requested = slugify(nameHint || path.basename(cwd) || "tmux");
+
+  if (nameHint && (await sessionExists(requested))) {
+    return { session: requested, created: false };
+  }
+
+  const session = nameHint ? requested : await uniqueSessionName(requested);
+  await runTmux(["new-session", "-d", "-s", session, "-c", cwd]);
+
+  if (!(await sessionExists(session))) {
+    throw new Error(`Failed to create tmux session '${session}'`);
+  }
+  return { session, created: true };
+}
+
+async function paneCwdForSession(session) {
+  if (!session) return "";
+  const out = await runTmux(
+    ["display-message", "-p", "-t", session, "#{pane_current_path}"],
+    { allowError: true },
+  );
+  return out || "";
+}
+
+async function activePaneForSession(session) {
+  if (!session) return "";
+  const out = await runTmux(
+    ["display-message", "-p", "-t", session, "#{pane_id}"],
+    { allowError: true },
+  );
+  return out || "";
+}
+
+async function activePaneInfoForSession(session) {
+  if (!session) return null;
+  const out = await runTmux(
+    [
+      "display-message",
+      "-p",
+      "-t",
+      session,
+      "#{pane_id}\t#{pane_current_path}\t#{pane_current_command}\t#{window_index}\t#{window_name}\t#{pane_index}",
+    ],
+    { allowError: true },
+  );
+  if (!out) return null;
+  const [paneId, cwd, command, windowIndex, windowName, paneIndex] = out.split("\t");
+  return {
+    paneId: paneId || "",
+    cwd: cwd || "",
+    command: command || "",
+    windowIndex: Number(windowIndex || 0),
+    windowName: windowName || "",
+    paneIndex: Number(paneIndex || 0),
+  };
+}
+
+function createWindow() {
+  const win = new BrowserWindow({
+    width: 1500,
+    height: 940,
+    minWidth: 980,
+    minHeight: 620,
+    backgroundColor: "#111317",
+    frame: false,
+    titleBarStyle: "hidden",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  win.loadFile(path.join(__dirname, "index.html"));
+}
+
+function withPty(id, fn) {
+  const proc = ptys.get(id);
+  if (!proc) return;
+  fn(proc);
+}
+
+ipcMain.handle("window:minimize", (event) => {
+  BrowserWindow.fromWebContents(event.sender)?.minimize();
+});
+
+ipcMain.handle("window:toggle-maximize", (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win) return false;
+  if (win.isMaximized()) {
+    win.unmaximize();
+    return false;
+  }
+  win.maximize();
+  return true;
+});
+
+ipcMain.handle("window:close", (event) => {
+  BrowserWindow.fromWebContents(event.sender)?.close();
+});
+
+ipcMain.handle("app:settings:read", async () => readSettings());
+
+ipcMain.handle("app:settings:write", async (_event, payload = {}) => {
+  const existing = await readSettings();
+  const merged = {
+    ...existing,
+    ...(payload || {}),
+  };
+  await writeSettings(merged);
+  return { ok: true };
+});
+
+ipcMain.handle("app:clipboard:read", async () => {
+  try {
+    return { ok: true, text: clipboard.readText() || "" };
+  } catch (error) {
+    return { ok: false, message: String(error?.message || error || "clipboard read failed"), text: "" };
+  }
+});
+
+ipcMain.handle("app:clipboard:write", async (_event, payload = {}) => {
+  try {
+    clipboard.writeText(String(payload.text || ""));
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, message: String(error?.message || error || "clipboard write failed") };
+  }
+});
+
+ipcMain.handle("ui:session-context-menu", async (event, payload = {}) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const sessionName = String(payload.sessionName || "").trim();
+  if (!win || !sessionName) {
+    return { action: "none" };
+  }
+
+  const pinned = Boolean(payload.pinned);
+  const currentFolderId = slugify(payload.currentFolderId || "");
+  const quickActions = payload.quickActions && typeof payload.quickActions === "object"
+    ? payload.quickActions
+    : {};
+  const hasStartAction = Boolean(quickActions.start);
+  const hasStopAction = Boolean(quickActions.stop);
+  const hasRestartAction = Boolean(quickActions.restart);
+  const folders = Array.isArray(payload.folders)
+    ? payload.folders
+        .map((folder) => ({
+          id: slugify(folder?.id || folder?.name || ""),
+          name: String(folder?.name || "").trim(),
+        }))
+        .filter((folder) => folder.id && folder.name)
+    : [];
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result = { action: "none" }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const moveSubmenu = [
+      {
+        label: "Ungrouped",
+        type: "radio",
+        checked: !currentFolderId,
+        click: () => finish({ action: "move-folder", folderId: "" }),
+      },
+      ...folders.map((folder) => ({
+        label: folder.name,
+        type: "radio",
+        checked: folder.id === currentFolderId,
+        click: () => finish({ action: "move-folder", folderId: folder.id }),
+      })),
+    ];
+
+    const menu = Menu.buildFromTemplate([
+      {
+        label: "Start",
+        enabled: hasStartAction,
+        click: () => finish({ action: "quick-start" }),
+      },
+      {
+        label: "Restart",
+        enabled: hasRestartAction,
+        click: () => finish({ action: "quick-restart" }),
+      },
+      {
+        label: "Stop",
+        enabled: hasStopAction,
+        click: () => finish({ action: "quick-stop" }),
+      },
+      {
+        label: "Edit Quick Actions",
+        click: () => finish({ action: "quick-edit" }),
+      },
+      { type: "separator" },
+      {
+        label: "Rename Session",
+        click: () => finish({ action: "rename" }),
+      },
+      {
+        label: pinned ? "Unpin Session" : "Pin Session",
+        click: () => finish({ action: "toggle-pin" }),
+      },
+      {
+        label: "Move to Folder",
+        submenu: moveSubmenu,
+      },
+      { type: "separator" },
+      {
+        label: "Close Session",
+        click: () => finish({ action: "close" }),
+      },
+    ]);
+
+    const x = Number(payload.x);
+    const y = Number(payload.y);
+    menu.popup({
+      window: win,
+      x: Number.isFinite(x) ? Math.max(0, Math.floor(x)) : undefined,
+      y: Number.isFinite(y) ? Math.max(0, Math.floor(y)) : undefined,
+      callback: () => finish({ action: "none" }),
+    });
+  });
+});
+
+ipcMain.handle("tmux:sessions", async () => listSessions());
+
+ipcMain.handle("tmux:create-session", async (_event, payload = {}) => {
+  let cwd = payload.cwd || "";
+  if (!cwd && payload.sourceSession) {
+    cwd = await paneCwdForSession(payload.sourceSession);
+  }
+  const result = await ensureSession(payload.name || "", cwd);
+  return { session: result.session, cwd, created: result.created };
+});
+
+ipcMain.handle("tmux:active-pane-info", async (_event, payload = {}) => {
+  const info = await activePaneInfoForSession(String(payload.session || ""));
+  return info || {};
+});
+
+ipcMain.handle("tmux:rename-session", async (_event, payload = {}) => {
+  const from = String(payload.from || "");
+  const to = slugify(payload.to || "");
+  if (!from || !to || !isValidSessionName(to)) {
+    return { ok: false, reason: "invalid_name", message: "Invalid session name", to };
+  }
+
+  try {
+    await runTmux(["rename-session", "-t", from, to]);
+    return { ok: true, to };
+  } catch (error) {
+    const message = String(error?.message || error || "");
+    if (message.toLowerCase().includes("duplicate")) {
+      return { ok: false, reason: "duplicate", message: "Session already exists", to };
+    }
+    return { ok: false, reason: "unknown", message: message || "Rename failed", to };
+  }
+});
+
+ipcMain.handle("tmux:kill-session", async (_event, payload = {}) => {
+  const name = String(payload.name || "");
+  await runTmux(["kill-session", "-t", name], { allowError: true });
+  const remaining = await listSessions();
+  return { ok: true, removed: name, remainingCount: remaining.length };
+});
+
+ipcMain.handle("tmux:reset-window", async (_event, payload = {}) => {
+  const session = payload.session;
+  if (!session) return { ok: false };
+
+  const windowId = await runTmux(
+    ["display-message", "-p", "-t", session, "#{window_id}"],
+    { allowError: true },
+  );
+
+  const paneLines = await runTmux(
+    ["list-panes", "-t", windowId || session, "-F", "#{?pane_active,1,0}\t#{pane_id}"],
+    { allowError: true },
+  );
+
+  for (const line of paneLines.split("\n")) {
+    if (!line.trim()) continue;
+    const [active, paneId] = line.split("\t");
+    if (active === "0" && paneId) {
+      await runTmux(["kill-pane", "-t", paneId], { allowError: true });
+    }
+  }
+  return { ok: true };
+});
+
+ipcMain.handle("tmux:list-windows", async (_event, payload = {}) => {
+  const out = await runTmux(
+    [
+      "list-windows",
+      "-t",
+      payload.session,
+      "-F",
+      "#{window_index}\t#{window_name}\t#{?window_active,1,0}\t#{window_panes}",
+    ],
+    { allowError: true },
+  );
+  return parseWindows(out);
+});
+
+ipcMain.handle("tmux:list-all-windows", async () => {
+  const out = await runTmux(
+    [
+      "list-windows",
+      "-a",
+      "-F",
+      "#{session_name}\t#{window_index}\t#{window_name}\t#{?window_active,1,0}\t#{window_panes}\t#{?window_activity_flag,1,0}",
+    ],
+    { allowError: true },
+  );
+  return parseAllWindows(out);
+});
+
+ipcMain.handle("tmux:select-window", async (_event, payload = {}) => {
+  await runTmux(["select-window", "-t", `${payload.session}:${payload.index}`], {
+    allowError: true,
+  });
+  return { ok: true };
+});
+
+ipcMain.handle("tmux:list-panes", async (_event, payload = {}) => {
+  const targetSession = String(payload.session || "");
+  const args = [
+    "list-panes",
+    ...(targetSession ? ["-t", targetSession] : ["-a"]),
+    "-F",
+    "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{?pane_active,1,0}\t#{pane_current_command}\t#{pane_current_path}",
+  ];
+  const out = await runTmux(args, { allowError: true });
+  return parsePanes(out);
+});
+
+ipcMain.handle("tmux:select-pane", async (_event, payload = {}) => {
+  const paneId = String(payload.paneId || "");
+  const session = String(payload.session || "");
+  const windowIndex = payload.windowIndex;
+
+  if (session) {
+    await runTmux(["switch-client", "-t", session], { allowError: true });
+  }
+
+  if (session && windowIndex !== undefined && windowIndex !== null) {
+    await runTmux(["select-window", "-t", `${session}:${windowIndex}`], { allowError: true });
+  }
+
+  if (paneId) {
+    await runTmux(["select-pane", "-t", paneId], { allowError: true });
+  }
+
+  return { ok: true };
+});
+
+ipcMain.handle("tmux:set-session-mouse", async (_event, payload = {}) => {
+  const session = String(payload.session || "");
+  if (!session) {
+    return { ok: false, message: "No session provided" };
+  }
+
+  const value = payload.enabled ? "on" : "off";
+  try {
+    await runTmux(["set-option", "-t", session, "mouse", value], { allowError: true });
+    return { ok: true, value };
+  } catch (error) {
+    return { ok: false, message: String(error?.message || error || "Failed to set mouse option") };
+  }
+});
+
+ipcMain.handle("tmux:send-keys", async (_event, payload = {}) => {
+  const session = String(payload.session || "");
+  const paneIdHint = String(payload.paneId || "");
+  const enter = payload.enter !== false;
+
+  const commands = Array.isArray(payload.commands)
+    ? payload.commands.map((line) => String(line || "").trim()).filter(Boolean)
+    : [String(payload.command || "").trim()].filter(Boolean);
+
+  if (commands.length === 0) {
+    return { ok: false, message: "No commands provided" };
+  }
+
+  let paneId = paneIdHint;
+  if (!paneId && session) {
+    paneId = await activePaneForSession(session);
+  }
+
+  if (!paneId) {
+    return { ok: false, message: "No pane target available" };
+  }
+
+  for (const command of commands) {
+    await runTmux(["send-keys", "-t", paneId, command], { allowError: true });
+    if (enter) {
+      await runTmux(["send-keys", "-t", paneId, "C-m"], { allowError: true });
+    }
+  }
+
+  return { ok: true, paneId, sent: commands.length };
+});
+
+ipcMain.handle("tmux:copy-mode-command", async (_event, payload = {}) => {
+  const session = String(payload.session || "");
+  const command = String(payload.command || "");
+  if (!session) {
+    return { ok: false, message: "No active session" };
+  }
+
+  const pane = await activePaneForSession(session);
+  if (!pane) {
+    return { ok: false, message: "No active pane for session" };
+  }
+
+  try {
+    if (command === "enter") {
+      await runTmux(["copy-mode", "-t", pane], { allowError: true });
+      return { ok: true };
+    }
+
+    if (command === "copy-line") {
+      await runTmux(["copy-mode", "-t", pane], { allowError: true });
+      await runTmux(["send-keys", "-t", pane, "-X", "copy-line"], { allowError: true });
+      const text = await runTmux(["save-buffer", "-"], { allowError: true });
+      return { ok: true, text };
+    }
+
+    if (command === "copy-selection") {
+      await runTmux(["send-keys", "-t", pane, "-X", "copy-selection-and-cancel"], {
+        allowError: true,
+      });
+      const text = await runTmux(["save-buffer", "-"], { allowError: true });
+      return { ok: true, text };
+    }
+
+    if (command === "cancel") {
+      await runTmux(["send-keys", "-t", pane, "-X", "cancel"], { allowError: true });
+      return { ok: true };
+    }
+
+    return { ok: false, message: `Unknown copy mode command: ${command}` };
+  } catch (error) {
+    return { ok: false, message: String(error?.message || error || "copy mode failed") };
+  }
+});
+
+ipcMain.handle("pty:create", (event, payload = {}) => {
+  const id = crypto.randomUUID();
+  const session = payload.session;
+  const cols = Number(payload.cols || 140);
+  const rows = Number(payload.rows || 40);
+  const sender = event.sender;
+
+  function sendIfAlive(channel, payloadData) {
+    if (!sender || sender.isDestroyed()) return;
+    try {
+      sender.send(channel, payloadData);
+    } catch {
+      // Ignore emits during app/window teardown.
+    }
+  }
+
+  const proc = pty.spawn(
+    "tmux",
+    ["attach-session", "-t", session],
+    {
+      name: "xterm-256color",
+      cols,
+      rows,
+      cwd: os.homedir(),
+      env: process.env,
+    },
+  );
+
+  proc.onData((data) => {
+    sendIfAlive("pty:data", { id, data });
+  });
+
+  proc.onExit((exit) => {
+    ptys.delete(id);
+    sendIfAlive("pty:exit", { id, exitCode: exit.exitCode || 0 });
+  });
+
+  ptys.set(id, proc);
+  return { id };
+});
+
+ipcMain.handle("pty:write", (_event, payload = {}) => {
+  withPty(payload.id, (proc) => proc.write(payload.data || ""));
+  return { ok: true };
+});
+
+ipcMain.handle("pty:resize", (_event, payload = {}) => {
+  withPty(payload.id, (proc) => {
+    const cols = Math.max(20, Number(payload.cols || 80));
+    const rows = Math.max(8, Number(payload.rows || 24));
+    proc.resize(cols, rows);
+  });
+  return { ok: true };
+});
+
+ipcMain.handle("pty:kill", (_event, payload = {}) => {
+  withPty(payload.id, (proc) => proc.kill());
+  ptys.delete(payload.id);
+  return { ok: true };
+});
+
+app.whenReady().then(() => {
+  createWindow();
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") app.quit();
+});
+
+app.on("before-quit", () => {
+  for (const proc of ptys.values()) {
+    proc.kill();
+  }
+  ptys.clear();
+});
