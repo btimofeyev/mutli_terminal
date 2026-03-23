@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld("tmuxChrome", {
     setSessionMouse: (payload) => ipcRenderer.invoke("tmux:set-session-mouse", payload),
     sendKeys: (payload) => ipcRenderer.invoke("tmux:send-keys", payload),
     copyModeCommand: (payload) => ipcRenderer.invoke("tmux:copy-mode-command", payload),
+    scrollHistory: (payload) => ipcRenderer.invoke("tmux:scroll-history", payload),
   },
   app: {
     readSettings: () => ipcRenderer.invoke("app:settings:read"),

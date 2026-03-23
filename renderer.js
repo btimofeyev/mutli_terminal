@@ -1,5 +1,32 @@
 import { Terminal } from "./node_modules/@xterm/xterm/lib/xterm.mjs";
 import { FitAddon } from "./node_modules/@xterm/addon-fit/lib/addon-fit.mjs";
+import {
+  paletteState,
+  sheetState,
+  primaryModifierLabel,
+  initPalette,
+  closePalette,
+  openPalette,
+  showSheet,
+  closeSheet,
+  showPromptSheet,
+  showConfirmSheet,
+  renderPaletteExternal,
+  isPaletteOpen,
+  getPaletteMode,
+  runPaletteSelection,
+  runPaletteSelectionBackground,
+} from "./palette.js";
+import {
+  toSlug,
+  basenameFromPath,
+  normalizePath,
+  directoryDisplayName,
+  truncateMiddle,
+  displaySessionName,
+  relativeAge,
+  parseCommandLines,
+} from "./utils.js";
 
 const api = window.tmuxChrome;
 
@@ -20,18 +47,7 @@ const closeBtn = document.getElementById("closeBtn");
 const minimizeBtn = document.getElementById("minimizeBtn");
 const maximizeBtn = document.getElementById("maximizeBtn");
 
-const palette = document.getElementById("palette");
-const paletteInput = document.getElementById("paletteInput");
-const paletteList = document.getElementById("paletteList");
-const paletteHint = document.getElementById("paletteHint");
-
-const sheetOverlay = document.getElementById("sheetOverlay");
-const sheetTitle = document.getElementById("sheetTitle");
-const sheetText = document.getElementById("sheetText");
-const sheetForm = document.getElementById("sheetForm");
-const sheetInput = document.getElementById("sheetInput");
-const sheetCancelBtn = document.getElementById("sheetCancelBtn");
-const sheetSubmitBtn = document.getElementById("sheetSubmitBtn");
+// palette and sheet DOM elements are now in palette.js
 
 const toastRoot = document.getElementById("toastRoot");
 
@@ -88,8 +104,7 @@ const defaultSettings = {
   sessionActions: {},
 };
 
-const isMac = navigator.platform.toLowerCase().includes("mac");
-const primaryModifierLabel = isMac ? "Cmd" : "Ctrl";
+// primaryModifierLabel is now imported from palette.js
 
 let settings = { ...defaultSettings };
 
@@ -126,15 +141,7 @@ let refreshInFlight = null;
 let refreshQueued = false;
 let startupRestoreAttempted = false;
 
-const paletteState = {
-  open: false,
-  mode: "all",
-  query: "",
-  items: [],
-  selected: 0,
-};
-
-let sheetState = null;
+// paletteState and sheetState are now imported from palette.js
 
 function debounce(fn, ms = 120) {
   let timer = null;
@@ -150,44 +157,6 @@ function byName(name) {
 
 function sessionIndex(name, arr = sessions) {
   return arr.findIndex((s) => s.name === name);
-}
-
-function toSlug(value) {
-  return (value || "")
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
-
-function basenameFromPath(value) {
-  if (!value) return "";
-  const clean = String(value).replace(/\/+$/, "");
-  const parts = clean.split("/");
-  return parts[parts.length - 1] || clean;
-}
-
-function normalizePath(value) {
-  let clean = String(value || "").trim();
-  if (!clean) return "";
-  clean = clean.replace(/\/+/g, "/");
-  if (!clean.startsWith("/")) return "";
-  if (clean.length > 1) clean = clean.replace(/\/+$/, "");
-  return clean || "/";
-}
-
-function directoryDisplayName(pathValue) {
-  const normalized = normalizePath(pathValue);
-  if (normalized === "/") return "/";
-  return basenameFromPath(normalized) || normalized;
-}
-
-function truncateMiddle(value, max = 42) {
-  const text = String(value || "");
-  if (text.length <= max) return text;
-  const head = Math.floor((max - 1) / 2);
-  const tail = Math.max(0, max - head - 1);
-  return `${text.slice(0, head)}…${text.slice(text.length - tail)}`;
 }
 
 function getSessionUnreadCount(sessionName) {
@@ -296,10 +265,6 @@ function sessionHealthFor(session) {
   }
 
   return { state: "idle", lastOutputAt, reason: "" };
-}
-
-function displaySessionName(name, max = 22) {
-  return truncateMiddle(String(name || ""), max);
 }
 
 function sessionFreshnessAge(sessionName, health) {
@@ -543,11 +508,16 @@ function normalizeSessionActionsMap(rawMap) {
   return output;
 }
 
-function parseCommandLines(value) {
-  return String(value || "")
-    .split(/[\r\n;]+/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+function normalizeSessionRecencyMap(rawMap) {
+  const output = {};
+  if (!rawMap || typeof rawMap !== "object") return output;
+  for (const [sessionName, rawValue] of Object.entries(rawMap)) {
+    const session = String(sessionName || "").trim();
+    const value = Number(rawValue);
+    if (!session || !Number.isFinite(value) || value <= 0) continue;
+    output[session] = Math.trunc(value);
+  }
+  return output;
 }
 
 function normalizeWorkingDirectories(items) {
@@ -644,8 +614,10 @@ function isDirectoryCollapsed(directoryId) {
 function setDirectoryCollapsed(directoryId, collapsed) {
   if (!directoryId) return;
   const current = new Set(settings.collapsedDirectories);
+  const hadDirectory = current.has(directoryId);
   if (collapsed) current.add(directoryId);
   else current.delete(directoryId);
+  if (hadDirectory === current.has(directoryId)) return;
   settings.collapsedDirectories = [...current];
   scheduleSettingsWrite();
 }
@@ -853,36 +825,6 @@ function pruneSettingsToSessions(items) {
   if (names.size === 0) {
     unreadActivityInitialized = false;
   }
-}
-
-function fuzzyScore(text, query) {
-  if (!query) return 1;
-  const t = text.toLowerCase();
-  const q = query.toLowerCase();
-
-  if (t.startsWith(q)) return 1100 - t.length;
-  if (t.includes(q)) return 800 - t.length;
-
-  let qi = 0;
-  let score = 0;
-  for (let i = 0; i < t.length && qi < q.length; i += 1) {
-    if (t[i] === q[qi]) {
-      score += 10;
-      qi += 1;
-    }
-  }
-  return qi === q.length ? score : -1;
-}
-
-function relativeAge(ts) {
-  const delta = Math.max(0, Date.now() - Number(ts || 0));
-  const minute = 60_000;
-  const hour = 60 * minute;
-  const day = 24 * hour;
-  if (delta < minute) return "now";
-  if (delta < hour) return `${Math.floor(delta / minute)}m`;
-  if (delta < day) return `${Math.floor(delta / hour)}h`;
-  return `${Math.floor(delta / day)}d`;
 }
 
 function ensureRecencyFromSessions(items) {
@@ -1093,6 +1035,21 @@ function renderWindowTabs() {
     windowTabs.appendChild(btn);
   }
 }
+
+windowTabs.addEventListener(
+  "wheel",
+  (event) => {
+    if (windowTabs.scrollWidth <= windowTabs.clientWidth) return;
+
+    const dominantDelta =
+      Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+    if (dominantDelta === 0) return;
+
+    event.preventDefault();
+    windowTabs.scrollBy({ left: dominantDelta, behavior: "auto" });
+  },
+  { passive: false },
+);
 
 async function refreshWindows() {
   if (!activeSession) {
@@ -1656,753 +1613,6 @@ async function refreshSessions() {
   });
 
   return refreshInFlight;
-}
-
-function closePalette() {
-  if (!paletteState.open) return;
-  paletteState.open = false;
-  palette.hidden = true;
-  paletteInput.value = "";
-  paletteState.items = [];
-  paletteState.query = "";
-  paletteState.selected = 0;
-  if (!sheetState) setMode("Normal");
-  updateStatusline();
-}
-
-function getActionItems() {
-  const activeQuick = activeSession ? sessionQuickActionAvailability(activeSession) : null;
-  const actions = [
-    {
-      type: "action",
-      id: "new",
-      label: "New Session...",
-      meta: `${primaryModifierLabel}+N`,
-      run: async () => openPalette("new"),
-    },
-    {
-      type: "action",
-      id: "new-custom",
-      label: "Quick Named Session",
-      meta: "Skip template picker",
-      run: async () => createSessionFlow({ custom: true }),
-    },
-    {
-      type: "action",
-      id: "rename",
-      label: "Rename Session",
-      meta: "F2",
-      run: async () => renameActiveSessionFlow(),
-      disabled: !activeSession,
-    },
-    {
-      type: "action",
-      id: "quick-start-active",
-      label: "Quick Action: Start Active Session",
-      meta: "Run configured start commands",
-      run: async () => runSessionQuickActionFlow(activeSession, "start"),
-      disabled: !activeSession || !activeQuick?.start,
-    },
-    {
-      type: "action",
-      id: "quick-restart-active",
-      label: "Quick Action: Restart Active Session",
-      meta: "Run restart or stop+start commands",
-      run: async () => runSessionQuickActionFlow(activeSession, "restart"),
-      disabled: !activeSession || !activeQuick?.restart,
-    },
-    {
-      type: "action",
-      id: "quick-stop-active",
-      label: "Quick Action: Stop Active Session",
-      meta: "Run configured stop commands",
-      run: async () => runSessionQuickActionFlow(activeSession, "stop"),
-      disabled: !activeSession || !activeQuick?.stop,
-    },
-    {
-      type: "action",
-      id: "quick-edit-active",
-      label: "Quick Action: Edit Active Session",
-      meta: "Set start/restart/stop commands",
-      run: async () => editSessionQuickActionsFlow(activeSession),
-      disabled: !activeSession,
-    },
-    {
-      type: "action",
-      id: "toggle-pin",
-      label: activeSession && isSessionPinned(activeSession) ? "Unpin Active Session" : "Pin Active Session",
-      meta: "Keep session on top",
-      run: async () => {
-        if (!activeSession) return;
-        const nowPinned = toggleSessionPinned(activeSession);
-        sessions = sortSessions(sessions);
-        renderSessions();
-        showToast(nowPinned ? `Pinned '${activeSession}'` : `Unpinned '${activeSession}'`, "success");
-      },
-      disabled: !activeSession,
-    },
-    {
-      type: "action",
-      id: "close",
-      label: "Close Session",
-      meta: "Delete",
-      run: async () => closeActiveSessionFlow(),
-      disabled: !activeSession,
-    },
-    {
-      type: "action",
-      id: "reset",
-      label: "Reset Window Layout",
-      meta: "Close accidental side panes",
-      run: async () => resetActiveWindowLayout(),
-      disabled: !activeSession,
-    },
-    {
-      type: "action",
-      id: "refresh",
-      label: "Refresh Sessions",
-      meta: "Sync from tmux",
-      run: async () => refreshSessions(),
-    },
-    {
-      type: "action",
-      id: "folder-create",
-      label: "Add Working Directory",
-      meta: "Manage directory sidebar",
-      run: async () => createWorkingDirectoryFlow(),
-    },
-    {
-      type: "action",
-      id: "preset-create",
-      label: "Preset: Save Active Workspace",
-      meta: "Store cwd + optional startup command",
-      run: async () => createPresetFromActiveFlow(),
-      disabled: !activeSession,
-    },
-    {
-      type: "action",
-      id: "copy-native",
-      label: "Copy Selection",
-      meta: "Native selection to clipboard",
-      run: async () => copySelectionFlow(),
-    },
-    {
-      type: "action",
-      id: "paste",
-      label: "Paste",
-      meta: "Clipboard to terminal",
-      run: async () => pasteFlow(),
-      disabled: !activePtyId,
-    },
-    {
-      type: "action",
-      id: "copy-mode-enter",
-      label: "TMUX: Enter Copy Mode",
-      meta: "Start tmux copy mode",
-      run: async () => tmuxCopyModeFlow("enter"),
-      disabled: !activeSession,
-    },
-    {
-      type: "action",
-      id: "copy-mode-line",
-      label: "TMUX: Copy Current Line",
-      meta: "Copy tmux line to system clipboard",
-      run: async () => tmuxCopyModeFlow("copy-line"),
-      disabled: !activeSession,
-    },
-    {
-      type: "action",
-      id: "copy-mode-selection",
-      label: "TMUX: Copy Selection",
-      meta: "Copy tmux selection to system clipboard",
-      run: async () => tmuxCopyModeFlow("copy-selection"),
-      disabled: !activeSession,
-    },
-    {
-      type: "action",
-      id: "copy-mode-cancel",
-      label: "TMUX: Exit Copy Mode",
-      meta: "Cancel tmux copy mode",
-      run: async () => tmuxCopyModeFlow("cancel"),
-      disabled: !activeSession,
-    },
-  ];
-
-  return actions;
-}
-
-function getNewSessionItems() {
-  const sourceHint = activeSession ? `Use ${activeSession} cwd` : "Use home directory";
-  return [
-    {
-      type: "new-session",
-      id: "new-session:blank",
-      label: "Blank Session",
-      meta: sourceHint,
-      run: async () => createSessionFlow({ custom: false }),
-    },
-    {
-      type: "new-session",
-      id: "new-session:named",
-      label: "Blank Session (Named)",
-      meta: "Pick your own session name",
-      run: async () => createSessionFlow({ custom: true }),
-    },
-    ...settings.presets.map((preset) => ({
-      type: "template",
-      id: `template:${preset.id}`,
-      label: `Template: ${preset.name}`,
-      meta: `${truncateMiddle(preset.cwd, 44)}${preset.startupCommands.length ? " · startup cmd" : ""}`,
-      run: async () => launchPresetFlow(preset),
-    })),
-  ];
-}
-
-function getSessionItems() {
-  return sessions.map((session) => {
-    const unread = getSessionUnreadCount(session.name);
-    const info = sessionMetaForName(session.name);
-    const health = sessionHealthFor(session);
-
-    return {
-      type: "session",
-      id: `session:${session.name}`,
-      sessionName: session.name,
-      label: `Session: ${displaySessionName(session.name, 34)}`,
-      meta: buildSessionPaletteMeta(session, health, info, unread),
-      unread,
-      pinned: isSessionPinned(session.name),
-      recency: Number(settings.sessionRecency[session.name] || 0),
-      run: async () => openSession(session.name),
-    };
-  });
-}
-
-function getSessionQuickActionItems() {
-  const items = [];
-
-  for (const session of sessions) {
-    const name = session.name;
-    const availability = sessionQuickActionAvailability(name);
-
-    if (availability.start) {
-      items.push({
-        type: "session-action",
-        id: `session-action:start:${name}`,
-        sessionName: name,
-        label: `Start: ${displaySessionName(name, 30)}`,
-        meta: "Quick action",
-        run: async () => runSessionQuickActionFlow(name, "start"),
-      });
-    }
-
-    if (availability.restart) {
-      items.push({
-        type: "session-action",
-        id: `session-action:restart:${name}`,
-        sessionName: name,
-        label: `Restart: ${displaySessionName(name, 30)}`,
-        meta: "Quick action",
-        run: async () => runSessionQuickActionFlow(name, "restart"),
-      });
-    }
-
-    if (availability.stop) {
-      items.push({
-        type: "session-action",
-        id: `session-action:stop:${name}`,
-        sessionName: name,
-        label: `Stop: ${displaySessionName(name, 30)}`,
-        meta: "Quick action",
-        run: async () => runSessionQuickActionFlow(name, "stop"),
-      });
-    }
-
-    if (availability.start || availability.restart || availability.stop || name === activeSession) {
-      items.push({
-        type: "session-action",
-        id: `session-action:edit:${name}`,
-        sessionName: name,
-        label: `Edit Quick Actions: ${displaySessionName(name, 27)}`,
-        meta: "Set start/restart/stop commands",
-        run: async () => editSessionQuickActionsFlow(name),
-      });
-    }
-  }
-
-  return items;
-}
-
-function getPresetItems() {
-  return settings.presets.map((preset) => ({
-    type: "preset",
-    id: `preset:${preset.id}`,
-    label: `Preset: ${preset.name}`,
-    meta: `${truncateMiddle(preset.cwd, 44)}${preset.startupCommands.length ? " · startup cmd" : ""}`,
-    run: async () => launchPresetFlow(preset),
-  }));
-}
-
-function getPresetDeleteItems() {
-  return settings.presets.map((preset) => ({
-    type: "preset-delete",
-    id: `preset-delete:${preset.id}`,
-    label: `Delete Preset: ${preset.name}`,
-    meta: truncateMiddle(preset.cwd, 42),
-    run: async () => deletePresetFlow(preset),
-  }));
-}
-
-function getWindowItems() {
-  return switcherWindows.map((win) => ({
-    type: "window",
-    id: `window:${win.session}:${win.index}`,
-    sessionName: win.session,
-    windowIndex: Number(win.index || 0),
-    label: `Window: ${win.session}:${win.index} ${win.name || "window"}`,
-    meta: `${win.panes} panes${win.active ? " · active" : ""}`,
-    run: async () => switchToWindowFlow(win),
-  }));
-}
-
-function getPaneItems() {
-  return switcherPanes.map((pane) => ({
-    type: "pane",
-    id: `pane:${pane.paneId}`,
-    sessionName: pane.session,
-    windowIndex: Number(pane.windowIndex || 0),
-    paneIndex: Number(pane.paneIndex || 0),
-    label: `Pane: ${pane.session}:${pane.windowIndex}.${pane.paneIndex} ${pane.command || "shell"}`,
-    meta: truncateMiddle(pane.cwd || pane.windowName || "", 44),
-    run: async () => switchToPaneFlow(pane),
-  }));
-}
-
-function shortenLabel(value, max = 10) {
-  if (!value) return "";
-  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
-}
-
-function recentSessionNames(limit = 2) {
-  return [...sessions]
-    .sort((a, b) => {
-      const recA = Number(settings.sessionRecency[a.name] || 0);
-      const recB = Number(settings.sessionRecency[b.name] || 0);
-      return recB - recA;
-    })
-    .slice(0, limit)
-    .map((session) => shortenLabel(session.name, 10));
-}
-
-function sectionTitleForType(type) {
-  if (type === "action") return "Actions";
-  if (type === "new-session") return "New";
-  if (type === "template") return "Templates";
-  if (type === "preset") return "Presets";
-  if (type === "preset-delete") return "Preset Admin";
-  if (type === "session-action") return "Quick Actions";
-  if (type === "session") return "Sessions";
-  if (type === "window") return "Windows";
-  if (type === "pane") return "Panes";
-  return type;
-}
-
-function typeOrderForMode(mode) {
-  if (mode === "new") {
-    return {
-      "new-session": 0,
-      template: 1,
-    };
-  }
-
-  if (mode === "switch") {
-    return {
-      session: 0,
-      window: 1,
-      pane: 2,
-    };
-  }
-  return {
-    action: 0,
-    "session-action": 1,
-    preset: 2,
-    "preset-delete": 3,
-    session: 4,
-  };
-}
-
-function sessionOrderLookup() {
-  const index = new Map();
-  settings.sessionOrder.forEach((name, idx) => index.set(name, idx));
-  return index;
-}
-
-function switcherCurrentDirectoryId() {
-  if (selectedDirectoryId && directoryById(selectedDirectoryId)) {
-    return selectedDirectoryId;
-  }
-  if (!activeSession) return "";
-  return matchedDirectoryIdForSession(activeSession);
-}
-
-function switcherItemDirectoryId(item) {
-  const sessionName = String(item?.sessionName || "");
-  if (!sessionName) return "";
-  return matchedDirectoryIdForSession(sessionName);
-}
-
-function switcherMatchKind(item, queryLower) {
-  if (!queryLower) return "none";
-  const sessionName = String(item?.sessionName || "").toLowerCase();
-  const hay = `${item?.label || ""} ${item?.meta || ""}`.toLowerCase();
-  if ((sessionName && sessionName.includes(queryLower)) || hay.includes(queryLower)) {
-    return "exact";
-  }
-  return Number(item?.score || -1) >= 0 ? "fuzzy" : "none";
-}
-
-function switcherBucket(item, queryLower, currentDirectoryId) {
-  const directoryId = switcherItemDirectoryId(item);
-  const inCurrent = Boolean(currentDirectoryId && directoryId && directoryId === currentDirectoryId);
-  const unassigned = !directoryId;
-  const matchKind = switcherMatchKind(item, queryLower);
-  const exact = matchKind === "exact";
-
-  if (inCurrent && exact) return 0;
-  if (inCurrent) return 1;
-  if (!unassigned && exact) return 2;
-  if (!unassigned) return 3;
-  return 4;
-}
-
-function compareSwitchItems(a, b, query, orderIndex) {
-  const queryLower = String(query || "").trim().toLowerCase();
-  const currentDirectoryId = switcherCurrentDirectoryId();
-  const bucketA = switcherBucket(a, queryLower, currentDirectoryId);
-  const bucketB = switcherBucket(b, queryLower, currentDirectoryId);
-  if (bucketA !== bucketB) return bucketA - bucketB;
-
-  const typeOrder = { session: 0, window: 1, pane: 2 };
-  const typeA = typeOrder[a.type] ?? 99;
-  const typeB = typeOrder[b.type] ?? 99;
-  if (typeA !== typeB) return typeA - typeB;
-
-  const activeOrderIndex = orderIndex || sessionOrderLookup();
-  const idxA = activeOrderIndex.has(a.sessionName)
-    ? activeOrderIndex.get(a.sessionName)
-    : Number.MAX_SAFE_INTEGER;
-  const idxB = activeOrderIndex.has(b.sessionName)
-    ? activeOrderIndex.get(b.sessionName)
-    : Number.MAX_SAFE_INTEGER;
-  if (idxA !== idxB) return idxA - idxB;
-
-  if (a.type === "window" && b.type === "window") {
-    const wa = Number(a.windowIndex || 0);
-    const wb = Number(b.windowIndex || 0);
-    if (wa !== wb) return wa - wb;
-  }
-
-  if (a.type === "pane" && b.type === "pane") {
-    const wa = Number(a.windowIndex || 0);
-    const wb = Number(b.windowIndex || 0);
-    if (wa !== wb) return wa - wb;
-    const pa = Number(a.paneIndex || 0);
-    const pb = Number(b.paneIndex || 0);
-    if (pa !== pb) return pa - pb;
-  }
-
-  if (a.score !== b.score) return b.score - a.score;
-  return a.label.localeCompare(b.label);
-}
-
-function buildPaletteItems() {
-  const query = paletteState.query.trim();
-  const source =
-    paletteState.mode === "switch"
-      ? [...getSessionItems(), ...getWindowItems(), ...getPaneItems()]
-      : paletteState.mode === "new"
-        ? [...getNewSessionItems()]
-        : [
-            ...getActionItems(),
-            ...getSessionQuickActionItems(),
-            ...getPresetItems(),
-            ...getPresetDeleteItems(),
-            ...getSessionItems(),
-          ];
-
-  const typeOrder = typeOrderForMode(paletteState.mode);
-
-  const withScore = source
-    .map((item) => {
-      const score = fuzzyScore(`${item.label} ${item.meta || ""}`, query);
-      return { ...item, score };
-    })
-    .filter((item) => item.score >= 0 && !item.disabled);
-
-  const switchOrderIndex = paletteState.mode === "switch" ? sessionOrderLookup() : null;
-  withScore.sort((a, b) => {
-    if (paletteState.mode === "switch") {
-      return compareSwitchItems(a, b, query, switchOrderIndex);
-    }
-
-    const orderA = typeOrder[a.type] ?? 99;
-    const orderB = typeOrder[b.type] ?? 99;
-    if (orderA !== orderB) return orderA - orderB;
-
-    if (a.type === "session" && b.type === "session") {
-      const pinA = isSessionPinned(a.sessionName) ? 1 : 0;
-      const pinB = isSessionPinned(b.sessionName) ? 1 : 0;
-      if (pinA !== pinB) return pinB - pinA;
-
-      const recA = Number(settings.sessionRecency[a.sessionName] || 0);
-      const recB = Number(settings.sessionRecency[b.sessionName] || 0);
-      if (recA !== recB) return recB - recA;
-    }
-
-    if (a.type === "window" && b.type === "window") {
-      const activeA = a.sessionName === activeSession ? 1 : 0;
-      const activeB = b.sessionName === activeSession ? 1 : 0;
-      if (activeA !== activeB) return activeB - activeA;
-    }
-
-    if (a.type === "pane" && b.type === "pane") {
-      const activeA = a.sessionName === activeSession ? 1 : 0;
-      const activeB = b.sessionName === activeSession ? 1 : 0;
-      if (activeA !== activeB) return activeB - activeA;
-    }
-
-    if (a.score !== b.score) return b.score - a.score;
-    return a.label.localeCompare(b.label);
-  });
-
-  paletteState.items = withScore;
-  if (paletteState.selected >= withScore.length) {
-    paletteState.selected = Math.max(0, withScore.length - 1);
-  }
-}
-
-function renderPalette() {
-  buildPaletteItems();
-  paletteList.innerHTML = "";
-
-  if (paletteState.items.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "palette-empty";
-    if (paletteState.mode === "switch") {
-      empty.textContent = "No matching sessions, windows, or panes";
-    } else if (paletteState.mode === "new") {
-      empty.textContent = "No matching templates";
-    } else {
-      empty.textContent = "No matching actions, presets, or sessions";
-    }
-    paletteList.appendChild(empty);
-    return;
-  }
-
-  let lastType = "";
-  paletteState.items.forEach((item, index) => {
-    if (item.type !== lastType) {
-      lastType = item.type;
-      const section = document.createElement("div");
-      section.className = "palette-section";
-      section.textContent = sectionTitleForType(item.type);
-      paletteList.appendChild(section);
-    }
-
-    const row = document.createElement("button");
-    row.className = `palette-item ${index === paletteState.selected ? "active" : ""}`;
-    row.type = "button";
-
-    const label = document.createElement("span");
-    label.className = "label";
-    label.textContent = item.label;
-
-    const meta = document.createElement("span");
-    meta.className = "meta";
-    meta.textContent = item.meta || "";
-
-    row.appendChild(label);
-    row.appendChild(meta);
-
-    row.addEventListener("click", async () => {
-      paletteState.selected = index;
-      await runPaletteSelection();
-    });
-
-    paletteList.appendChild(row);
-  });
-
-  const recent = recentSessionNames();
-  const recentText = recent.length > 0 ? ` · Recent ${recent.join(" / ")}` : "";
-
-  if (paletteState.mode === "switch") {
-    paletteHint.textContent =
-      `Global switcher · Enter jump · ${primaryModifierLabel}+Enter select · Esc close · ` +
-      `${primaryModifierLabel}+J open${recentText}`;
-    return;
-  }
-
-  if (paletteState.mode === "new") {
-    paletteHint.textContent = `New session launcher · Enter create · Esc close · ${primaryModifierLabel}+N open`;
-    return;
-  }
-
-  paletteHint.textContent = `Command palette · Enter run · Esc close · ${primaryModifierLabel}+Shift+P open${recentText}`;
-}
-
-function openPalette(mode = "all") {
-  if (busyCount > 0 || sheetState) return;
-  if (paletteState.open && paletteState.mode === mode) {
-    paletteInput.focus();
-    paletteInput.select();
-    return;
-  }
-  paletteState.open = true;
-  paletteState.mode = mode;
-  paletteState.query = "";
-  paletteState.selected = 0;
-
-  palette.hidden = false;
-  if (mode === "switch") {
-    paletteInput.placeholder = "Jump to session, window, or pane...";
-  } else if (mode === "new") {
-    paletteInput.placeholder = "Create blank session or launch template...";
-  } else {
-    paletteInput.placeholder = "Run action, preset, or switch session...";
-  }
-  if (mode === "switch") setMode("Switcher");
-  else if (mode === "new") setMode("New");
-  else setMode("Palette");
-  renderPalette();
-
-  if (mode === "switch") {
-    void loadSwitcherData({ force: true })
-      .then(() => {
-        if (paletteState.open && paletteState.mode === "switch") {
-          renderPalette();
-        }
-      })
-      .catch(() => {});
-  }
-
-  queueMicrotask(() => {
-    paletteInput.focus();
-    paletteInput.select();
-  });
-}
-
-async function runPaletteSelection() {
-  const picked = paletteState.items[paletteState.selected];
-  if (!picked) return;
-  closePalette();
-
-  try {
-    await picked.run();
-  } catch (error) {
-    showToast(error.message || String(error), "error");
-  }
-}
-
-async function runPaletteSelectionBackground() {
-  const picked = paletteState.items[paletteState.selected];
-  if (!picked) return;
-  const supportsBackgroundSelect = picked.type === "session" || picked.type === "window" || picked.type === "pane";
-  if (!supportsBackgroundSelect) {
-    await runPaletteSelection();
-    return;
-  }
-
-  closePalette();
-  const targetSession = String(picked.sessionName || "");
-  if (!targetSession || !byName(targetSession)) return;
-  setSingleSessionSelection(targetSession);
-  const directoryId = matchedDirectoryIdForSession(targetSession);
-  if (directoryId) setSelectedDirectory(directoryId);
-  renderSessions();
-  updateUiState();
-  showToast(`Selected '${targetSession}'`, "success");
-}
-
-async function showSheet(config) {
-  if (sheetState) return null;
-
-  const {
-    title,
-    text,
-    submitLabel = "OK",
-    cancelLabel = "Cancel",
-    withInput = false,
-    value = "",
-    placeholder = "",
-    validate,
-  } = config;
-
-  sheetTitle.textContent = title || "Dialog";
-  sheetText.textContent = text || "";
-  sheetSubmitBtn.textContent = submitLabel;
-  sheetCancelBtn.textContent = cancelLabel;
-
-  sheetInput.hidden = !withInput;
-  sheetInput.value = withInput ? value : "";
-  sheetInput.placeholder = placeholder;
-
-  setMode("Dialog");
-  sheetOverlay.hidden = false;
-
-  return new Promise((resolve) => {
-    sheetState = {
-      resolve,
-      withInput,
-      validate,
-    };
-
-    if (withInput) {
-      queueMicrotask(() => {
-        sheetInput.focus();
-        sheetInput.select();
-      });
-    } else {
-      queueMicrotask(() => {
-        sheetSubmitBtn.focus();
-      });
-    }
-  });
-}
-
-function closeSheet(result) {
-  if (!sheetState) return;
-  const pending = sheetState;
-  sheetState = null;
-  sheetOverlay.hidden = true;
-  setMode("Normal");
-  updateStatusline();
-  pending.resolve(result);
-}
-
-async function showPromptSheet(title, text, value, placeholder) {
-  return showSheet({
-    title,
-    text,
-    submitLabel: "Save",
-    withInput: true,
-    value,
-    placeholder,
-    validate: (raw) => {
-      const slug = toSlug(raw);
-      if (!slug) return "Name must include letters or numbers.";
-      return "";
-    },
-  });
-}
-
-async function showConfirmSheet(title, text, submitLabel = "Confirm") {
-  const result = await showSheet({
-    title,
-    text,
-    submitLabel,
-    withInput: false,
-  });
-  return Boolean(result && result.ok);
 }
 
 function hasDirectoryPath(pathValue, ignoreId = "") {
@@ -3275,6 +2485,47 @@ terminalHost.addEventListener("mouseup", () => {
   autoCopySelectionToClipboard();
 });
 
+function wheelDeltaToLineCount(event) {
+  const deltaY = Number(event.deltaY || 0);
+  if (!Number.isFinite(deltaY) || deltaY === 0) {
+    return 0;
+  }
+
+  const unit = event.deltaMode === 1 ? 3 : event.deltaMode === 2 ? Math.max(terminal.rows, 1) : 40;
+  const scaled = Math.abs(deltaY) / unit;
+  return Math.max(1, Math.min(20, Math.round(scaled) || 1)) * Math.sign(deltaY);
+}
+
+function shouldInterceptTerminalWheel(event) {
+  if (!activeSession) return false;
+  if (event.ctrlKey || event.metaKey) return false;
+
+  const lines = wheelDeltaToLineCount(event);
+  if (lines === 0) return false;
+
+  event.preventDefault();
+  event.stopPropagation();
+  api.tmux.scrollHistory({ session: activeSession, lines }).catch(() => {});
+  return true;
+}
+
+terminalHost.addEventListener(
+  "wheel",
+  (event) => {
+    if (shouldInterceptTerminalWheel(event)) {
+      event.stopImmediatePropagation();
+    }
+  },
+  { passive: false, capture: true },
+);
+
+terminal.attachCustomWheelEventHandler((event) => {
+  if (shouldInterceptTerminalWheel(event)) {
+    return false;
+  }
+  return true;
+});
+
 terminal.attachCustomKeyEventHandler((event) => {
   if (event.type !== "keydown") return true;
   const cmdOrCtrl = event.metaKey || event.ctrlKey;
@@ -3533,8 +2784,7 @@ window.addEventListener("keydown", async (event) => {
 async function loadSettings() {
   try {
     const loaded = await api.app.readSettings();
-    const safeRecency =
-      loaded?.sessionRecency && typeof loaded.sessionRecency === "object" ? loaded.sessionRecency : {};
+    const safeRecency = normalizeSessionRecencyMap(loaded?.sessionRecency);
     const pinnedSessions = Array.isArray(loaded?.pinnedSessions)
       ? [...new Set(loaded.pinnedSessions.map((item) => String(item || "").trim()).filter(Boolean))]
       : [];
@@ -3593,6 +2843,73 @@ async function loadSettings() {
 
 async function init() {
   await loadSettings();
+  
+  // Initialize palette module with DOM elements and state accessors
+  initPalette({
+    // DOM elements
+    palette: document.getElementById("palette"),
+    paletteInput: document.getElementById("paletteInput"),
+    paletteList: document.getElementById("paletteList"),
+    paletteHint: document.getElementById("paletteHint"),
+    sheetOverlay: document.getElementById("sheetOverlay"),
+    sheetTitle: document.getElementById("sheetTitle"),
+    sheetText: document.getElementById("sheetText"),
+    sheetForm: document.getElementById("sheetForm"),
+    sheetInput: document.getElementById("sheetInput"),
+    sheetCancelBtn: document.getElementById("sheetCancelBtn"),
+    sheetSubmitBtn: document.getElementById("sheetSubmitBtn"),
+    
+    // State accessors
+    getBusyCount: () => busyCount,
+    getSessions: () => sessions,
+    getSettings: () => settings,
+    getActiveSession: () => activeSession,
+    getActivePtyId: () => activePtyId,
+    getSelectedDirectoryId: () => selectedDirectoryId,
+    getSwitcherWindows: () => switcherWindows,
+    getSwitcherPanes: () => switcherPanes,
+    
+    // Functions
+    showToast,
+    setMode,
+    updateStatusline,
+    renderSessions,
+    updateUiState,
+    byName,
+    toSlug,
+    directoryById,
+    matchedDirectoryIdForSession,
+    setSelectedDirectory,
+    setSingleSessionSelection,
+    sortSessions: () => {
+      sessions = sortSessions(sessions);
+    },
+    sessionQuickActionAvailability,
+    isSessionPinned,
+    toggleSessionPinned,
+    sessionMetaForName,
+    getSessionUnreadCount,
+    sessionHealthFor,
+    loadSwitcherData,
+    createSessionFlow,
+    renameActiveSessionFlow,
+    runSessionQuickActionFlow,
+    editSessionQuickActionsFlow,
+    closeActiveSessionFlow,
+    resetActiveWindowLayout,
+    refreshSessions,
+    createWorkingDirectoryFlow,
+    createPresetFromActiveFlow,
+    copySelectionFlow,
+    pasteFlow,
+    tmuxCopyModeFlow,
+    launchPresetFlow,
+    deletePresetFlow,
+    switchToWindowFlow,
+    switchToPaneFlow,
+    openSession,
+  });
+  
   setMode("Normal");
   updateUiState();
 

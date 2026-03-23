@@ -20,6 +20,9 @@ const defaultSettings = {
   sessionActions: {},
 };
 
+// Canonical versions of these utility functions live in utils.js (ES module for renderer).
+// Duplicated here because main.js is CommonJS and cannot import ES modules synchronously.
+// Keep in sync with utils.js when modifying.
 function slugify(value) {
   const raw = (value || "tmux").toLowerCase();
   const cleaned = raw.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
@@ -163,6 +166,20 @@ function normalizeSessionActionsMap(rawMap) {
   return output;
 }
 
+function normalizeSessionRecencyMap(rawMap) {
+  const output = {};
+  if (!rawMap || typeof rawMap !== "object") return output;
+
+  for (const [sessionName, rawValue] of Object.entries(rawMap)) {
+    const session = String(sessionName || "").trim();
+    const value = Number(rawValue);
+    if (!session || !Number.isFinite(value) || value <= 0) continue;
+    output[session] = Math.trunc(value);
+  }
+
+  return output;
+}
+
 function settingsFilePath() {
   return path.join(app.getPath("userData"), "tmux-chrome.settings.json");
 }
@@ -213,9 +230,7 @@ async function readSettings() {
         directoryIds,
       ),
       lastSort: parsed?.lastSort === "name" ? "name" : "manual",
-      sessionRecency: parsed?.sessionRecency && typeof parsed.sessionRecency === "object"
-        ? parsed.sessionRecency
-        : {},
+      sessionRecency: normalizeSessionRecencyMap(parsed?.sessionRecency),
       sessionActions: normalizeSessionActionsMap(parsed?.sessionActions),
     };
   } catch {
@@ -263,9 +278,7 @@ async function writeSettings(next) {
       directoryIds,
     ),
     lastSort: merged.lastSort === "name" ? "name" : "manual",
-    sessionRecency: merged.sessionRecency && typeof merged.sessionRecency === "object"
-      ? merged.sessionRecency
-      : {},
+    sessionRecency: normalizeSessionRecencyMap(merged.sessionRecency),
     sessionActions: normalizeSessionActionsMap(merged.sessionActions),
   };
 
@@ -439,12 +452,12 @@ async function activePaneInfoForSession(session) {
       "-p",
       "-t",
       session,
-      "#{pane_id}\t#{pane_current_path}\t#{pane_current_command}\t#{window_index}\t#{window_name}\t#{pane_index}",
+      "#{pane_id}\t#{pane_current_path}\t#{pane_current_command}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{?pane_in_mode,1,0}",
     ],
     { allowError: true },
   );
   if (!out) return null;
-  const [paneId, cwd, command, windowIndex, windowName, paneIndex] = out.split("\t");
+  const [paneId, cwd, command, windowIndex, windowName, paneIndex, inMode] = out.split("\t");
   return {
     paneId: paneId || "",
     cwd: cwd || "",
@@ -452,6 +465,7 @@ async function activePaneInfoForSession(session) {
     windowIndex: Number(windowIndex || 0),
     windowName: windowName || "",
     paneIndex: Number(paneIndex || 0),
+    inMode: inMode === "1",
   };
 }
 
@@ -847,6 +861,39 @@ ipcMain.handle("tmux:copy-mode-command", async (_event, payload = {}) => {
     return { ok: false, message: `Unknown copy mode command: ${command}` };
   } catch (error) {
     return { ok: false, message: String(error?.message || error || "copy mode failed") };
+  }
+});
+
+ipcMain.handle("tmux:scroll-history", async (_event, payload = {}) => {
+  const session = String(payload.session || "");
+  const rawLines = Number(payload.lines || 0);
+  const lines = Number.isFinite(rawLines) ? Math.trunc(rawLines) : 0;
+  if (!session) {
+    return { ok: false, message: "No active session" };
+  }
+  if (lines === 0) {
+    return { ok: true, lines: 0 };
+  }
+
+  const paneInfo = await activePaneInfoForSession(session);
+  const pane = String(paneInfo?.paneId || "");
+  if (!pane) {
+    return { ok: false, message: "No active pane for session" };
+  }
+
+  const command = lines < 0 ? "scroll-up" : "scroll-down";
+  const repeatCount = String(Math.max(1, Math.min(20, Math.abs(lines))));
+
+  try {
+    if (!paneInfo?.inMode) {
+      await runTmux(["copy-mode", "-e", "-t", pane], { allowError: true });
+    }
+    await runTmux(["send-keys", "-N", repeatCount, "-t", pane, "-X", command], {
+      allowError: true,
+    });
+    return { ok: true, paneId: pane, lines };
+  } catch (error) {
+    return { ok: false, message: String(error?.message || error || "scroll failed") };
   }
 });
 
