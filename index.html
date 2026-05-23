@@ -15,6 +15,10 @@
           <span class="title-sub" id="sessionLabel">No Session</span>
         </div>
         <div class="title-actions no-drag">
+          <label class="theme-toggle" title="Dark mode">
+            <input id="themeToggle" type="checkbox" aria-label="Dark mode" />
+            <span></span>
+          </label>
           <button class="win-btn" id="minimizeBtn" aria-label="Minimize">—</button>
           <button class="win-btn" id="maximizeBtn" aria-label="Maximize">□</button>
           <button class="win-btn close" id="closeBtn" aria-label="Close">×</button>
@@ -25,7 +29,7 @@
         <aside class="sidebar">
           <div class="sidebar-main">
             <div class="sidebar-header">
-              <h2>Directories</h2>
+              <h2>Workspaces</h2>
               <div class="sidebar-header-actions">
                 <span class="count-pill" id="sessionCount">0</span>
               </div>
@@ -34,8 +38,8 @@
               id="sessionSearch"
               class="search"
               type="text"
-              placeholder="Search directories or sessions"
-              aria-label="Search directories or sessions"
+              placeholder="Search workspaces or paths"
+              aria-label="Search workspaces or paths"
             />
             <div id="sessionList" class="session-list"></div>
           </div>
@@ -62,6 +66,20 @@
         </section>
       </main>
     </div>
+
+    <aside id="notificationPanel" class="notification-panel no-drag" hidden>
+      <header class="notification-panel-head">
+        <div>
+          <h2>Notifications</h2>
+          <p id="notificationPanelSummary">No unread workspace notifications</p>
+        </div>
+        <div class="notification-panel-actions">
+          <button id="clearNotificationsBtn" class="panel-btn" type="button">Clear</button>
+          <button id="closeNotificationPanelBtn" class="panel-btn" type="button" aria-label="Close notifications">×</button>
+        </div>
+      </header>
+      <div id="notificationList" class="notification-list"></div>
+    </aside>
 
     <section id="palette" class="palette-overlay no-drag" hidden>
       <div class="palette-panel">

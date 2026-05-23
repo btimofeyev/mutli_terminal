@@ -27,6 +27,7 @@ import {
   relativeAge,
   parseCommandLines,
 } from "./utils.js";
+import { buildWorkspaces } from "./workspace-model.js";
 
 const api = window.tmuxChrome;
 
@@ -35,6 +36,12 @@ const sessionCount = document.getElementById("sessionCount");
 const sessionSearch = document.getElementById("sessionSearch");
 const sessionList = document.getElementById("sessionList");
 const windowTabs = document.getElementById("windowTabs");
+const paletteOverlay = document.getElementById("palette");
+const notificationPanel = document.getElementById("notificationPanel");
+const notificationList = document.getElementById("notificationList");
+const notificationPanelSummary = document.getElementById("notificationPanelSummary");
+const clearNotificationsBtn = document.getElementById("clearNotificationsBtn");
+const closeNotificationPanelBtn = document.getElementById("closeNotificationPanelBtn");
 
 const dockNewBtn = document.getElementById("dockNewBtn");
 const dockCloseBtn = document.getElementById("dockCloseBtn");
@@ -46,6 +53,7 @@ const statusRight = document.getElementById("statusRight");
 const closeBtn = document.getElementById("closeBtn");
 const minimizeBtn = document.getElementById("minimizeBtn");
 const maximizeBtn = document.getElementById("maximizeBtn");
+const themeToggle = document.getElementById("themeToggle");
 
 // palette and sheet DOM elements are now in palette.js
 
@@ -63,26 +71,26 @@ const terminal = new Terminal({
   convertEol: true,
   scrollback: 50000,
   theme: {
-    background: "#09090c",
-    foreground: "#e5e1d8",
-    cursor: "#d5c6ae",
-    selectionBackground: "#c5b28b3d",
-    black: "#1c1a1b",
-    red: "#cb8d95",
-    green: "#90b39b",
-    yellow: "#c3ab82",
-    blue: "#9f9a92",
-    magenta: "#b29d9a",
-    cyan: "#9aaba0",
-    white: "#dfd9cf",
-    brightBlack: "#7c746b",
-    brightRed: "#dd9ca3",
-    brightGreen: "#a0c4ab",
-    brightYellow: "#d2be9a",
-    brightBlue: "#afa8a0",
-    brightMagenta: "#c3afac",
-    brightCyan: "#acc0b3",
-    brightWhite: "#f0ebe0",
+    background: "#fbfaf7",
+    foreground: "#242424",
+    cursor: "#3f3f3f",
+    selectionBackground: "#d8d2c5",
+    black: "#242424",
+    red: "#a54d4d",
+    green: "#34785d",
+    yellow: "#8a6f2a",
+    blue: "#53637a",
+    magenta: "#765777",
+    cyan: "#3f6f73",
+    white: "#e8e3da",
+    brightBlack: "#8a867f",
+    brightRed: "#b76464",
+    brightGreen: "#43876b",
+    brightYellow: "#9a7d34",
+    brightBlue: "#69778c",
+    brightMagenta: "#886888",
+    brightCyan: "#527d81",
+    brightWhite: "#fdfcf9",
   },
 });
 
@@ -102,6 +110,14 @@ const defaultSettings = {
   lastSort: "manual",
   sessionRecency: {},
   sessionActions: {},
+  notifications: [],
+  workspaceMetadataCache: {},
+  workspaceView: {
+    activeWorkspace: "",
+    sidebarWidth: 282,
+    notificationPanelOpen: false,
+  },
+  appearanceTheme: "light",
 };
 
 // primaryModifierLabel is now imported from palette.js
@@ -110,6 +126,7 @@ let settings = { ...defaultSettings };
 
 let sessions = [];
 let filteredSessions = [];
+let workspaces = [];
 let activeSession = "";
 let selectedDirectoryId = "";
 let activePtyId = "";
@@ -221,7 +238,7 @@ function scheduleHealthRefresh() {
     healthRenderTimer = null;
     renderSessions();
     updateStatusline();
-    if (paletteState.open) renderPalette();
+    if (paletteState.open) renderPaletteExternal();
   }, 360);
 }
 
@@ -284,21 +301,6 @@ function buildSessionRowMeta(session, health) {
   return parts.join(" · ");
 }
 
-function buildSessionPaletteMeta(session, health, info, unread) {
-  const command = String(info?.command || "").toLowerCase();
-  const showCommand = command && !["bash", "zsh", "fish", "sh"].includes(command);
-  const parts = [health.state];
-  if (isSessionPinned(session.name)) parts.push("Pinned");
-  if (unread > 0) parts.push(`${unread} new`);
-  parts.push(`${session.windows} windows`);
-  if (info?.cwd) parts.push(truncateMiddle(info.cwd, 30));
-  if (showCommand) parts.push(info.command);
-  const age = sessionFreshnessAge(session.name, health);
-  if (age) parts.push(age);
-  if (health.reason && health.state === "error") parts.push(truncateMiddle(health.reason, 32));
-  return parts.join(" · ");
-}
-
 function orderedSelectedSessions() {
   const order = sessions.map((session) => session.name);
   return order.filter((name) => selectedSessions.has(name));
@@ -314,7 +316,7 @@ function clearSessionSelection() {
   selectionAnchorSession = "";
   renderSessions();
   updateUiState();
-  if (paletteState.open) renderPalette();
+  if (paletteState.open) renderPaletteExternal();
 }
 
 function setSingleSessionSelection(name) {
@@ -323,7 +325,7 @@ function setSingleSessionSelection(name) {
   selectionAnchorSession = String(name || "");
   renderSessions();
   updateUiState();
-  if (paletteState.open) renderPalette();
+  if (paletteState.open) renderPaletteExternal();
 }
 
 function toggleSessionSelection(name) {
@@ -334,7 +336,7 @@ function toggleSessionSelection(name) {
   selectionAnchorSession = key;
   renderSessions();
   updateUiState();
-  if (paletteState.open) renderPalette();
+  if (paletteState.open) renderPaletteExternal();
 }
 
 function selectSessionRange(name) {
@@ -354,7 +356,7 @@ function selectSessionRange(name) {
   selectionAnchorSession = key;
   renderSessions();
   updateUiState();
-  if (paletteState.open) renderPalette();
+  if (paletteState.open) renderPaletteExternal();
 }
 
 function rebuildSessionMetaFromPanes(allPanes) {
@@ -435,6 +437,7 @@ function updateSessionUnreadFromWindows(allWindows) {
     if (nextFlag && !prevFlag) {
       markSessionOutput(name);
       sessionUnreadCounts[name] = Math.min(99, getSessionUnreadCount(name) + 1);
+      void addActivityNotification(name);
       changed = true;
     }
   }
@@ -518,6 +521,122 @@ function normalizeSessionRecencyMap(rawMap) {
     output[session] = Math.trunc(value);
   }
   return output;
+}
+
+function normalizeNotifications(items) {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set();
+  const output = [];
+  for (const entry of items) {
+    const id = String(entry?.id || "").trim();
+    const sessionName = String(entry?.sessionName || "").trim();
+    if (!id || !sessionName || seen.has(id)) continue;
+    seen.add(id);
+    output.push({
+      id,
+      sessionName,
+      paneId: String(entry?.paneId || "").trim(),
+      title: String(entry?.title || "Notification").trim() || "Notification",
+      body: String(entry?.body || "").trim(),
+      source: String(entry?.source || "app").trim() || "app",
+      createdAt: Number.isFinite(Number(entry?.createdAt)) ? Number(entry.createdAt) : Date.now(),
+      readAt: Number.isFinite(Number(entry?.readAt)) && Number(entry.readAt) > 0 ? Number(entry.readAt) : 0,
+    });
+  }
+  return output.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)).slice(0, 500);
+}
+
+function normalizeWorkspaceMetadataCache(rawMap) {
+  const output = {};
+  if (!rawMap || typeof rawMap !== "object") return output;
+  for (const [rawPath, rawMeta] of Object.entries(rawMap)) {
+    const cwd = normalizePath(rawPath || "");
+    if (!cwd || !rawMeta || typeof rawMeta !== "object") continue;
+    output[cwd] = {
+      cwd,
+      gitBranch: String(rawMeta.gitBranch || "").trim(),
+      gitDirty: Boolean(rawMeta.gitDirty),
+      inspectedAt: Number(rawMeta.inspectedAt || 0),
+      ok: rawMeta.ok !== false,
+    };
+  }
+  return output;
+}
+
+function normalizeWorkspaceView(rawView) {
+  const view = rawView && typeof rawView === "object" ? rawView : {};
+  const sidebarWidth = Number(view.sidebarWidth);
+  return {
+    activeWorkspace: String(view.activeWorkspace || "").trim(),
+    sidebarWidth: Number.isFinite(sidebarWidth) ? Math.max(220, Math.min(520, Math.trunc(sidebarWidth))) : 282,
+    notificationPanelOpen: Boolean(view.notificationPanelOpen),
+  };
+}
+
+function normalizeAppearanceTheme(value) {
+  return value === "dark" ? "dark" : "light";
+}
+
+const terminalThemes = {
+  light: {
+    background: "#fbfaf7",
+    foreground: "#242424",
+    cursor: "#3f3f3f",
+    selectionBackground: "#d8d2c5",
+    black: "#242424",
+    red: "#a54d4d",
+    green: "#34785d",
+    yellow: "#8a6f2a",
+    blue: "#53637a",
+    magenta: "#765777",
+    cyan: "#3f6f73",
+    white: "#e8e3da",
+    brightBlack: "#8a867f",
+    brightRed: "#b76464",
+    brightGreen: "#43876b",
+    brightYellow: "#9a7d34",
+    brightBlue: "#69778c",
+    brightMagenta: "#886888",
+    brightCyan: "#527d81",
+    brightWhite: "#fdfcf9",
+  },
+  dark: {
+    background: "#1f1f20",
+    foreground: "#e9e6df",
+    cursor: "#f1eee7",
+    selectionBackground: "#4b4842",
+    black: "#242426",
+    red: "#d7827e",
+    green: "#8fbfa3",
+    yellow: "#d2b879",
+    blue: "#9ba7b8",
+    magenta: "#c0a1c2",
+    cyan: "#91babd",
+    white: "#dfdbd2",
+    brightBlack: "#77736b",
+    brightRed: "#e19591",
+    brightGreen: "#a2d1b4",
+    brightYellow: "#dec98d",
+    brightBlue: "#adb8c7",
+    brightMagenta: "#d0b3d2",
+    brightCyan: "#a6cccf",
+    brightWhite: "#fbf7ef",
+  },
+};
+
+function applyAppearanceTheme() {
+  const theme = normalizeAppearanceTheme(settings.appearanceTheme);
+  document.documentElement.dataset.theme = theme;
+  terminal.options.theme = terminalThemes[theme];
+  if (themeToggle) {
+    themeToggle.checked = theme === "dark";
+  }
+}
+
+function toggleAppearanceTheme() {
+  settings.appearanceTheme = normalizeAppearanceTheme(settings.appearanceTheme) === "dark" ? "light" : "dark";
+  applyAppearanceTheme();
+  scheduleSettingsWrite();
 }
 
 function normalizeWorkingDirectories(items) {
@@ -857,9 +976,6 @@ function sortSessions(items) {
     const pinB = isSessionPinned(b.name) ? 1 : 0;
     if (pinA !== pinB) return pinB - pinA;
 
-    if (sortMode === "name") {
-      return a.name.localeCompare(b.name);
-    }
     return a.name.localeCompare(b.name);
   });
 }
@@ -975,11 +1091,11 @@ function setMode(next) {
 }
 
 function updateStatusline() {
-  const unreadTotal = Object.values(sessionUnreadCounts).reduce((sum, value) => sum + Number(value || 0), 0);
+  const unreadTotal = totalUnreadCount();
   const activitySuffix = unreadTotal > 0 ? ` · ${unreadTotal} new` : "";
   const summary = activeSession
-    ? `${activeSession} · ${sessions.length} sessions${activitySuffix}`
-    : `${sessions.length} sessions${activitySuffix}`;
+    ? `${activeSession} · ${sessions.length} workspaces${activitySuffix}`
+    : `${sessions.length} workspaces${activitySuffix}`;
 
   if (busyCount > 0 && busyLabel) {
     statusLeft.textContent = uiMode === "Normal" ? "" : uiMode;
@@ -994,6 +1110,8 @@ function updateStatusline() {
 function updateUiState() {
   const disabledByBusy = busyCount > 0;
   sessionLabel.textContent = activeSession || "No Session";
+  const activeUnread = activeSession ? unreadNotificationCount(activeSession) : 0;
+  terminalHost.parentElement?.classList.toggle("has-notification", activeUnread > 0);
 
   dockCloseBtn.disabled = disabledByBusy || !activeSession;
   dockNewBtn.disabled = disabledByBusy;
@@ -1080,11 +1198,13 @@ async function loadSwitcherData(options = {}) {
     switcherWindows = Array.isArray(allWindows) ? allWindows : [];
     switcherPanes = Array.isArray(allPanes) ? allPanes : [];
     rebuildSessionMetaFromPanes(switcherPanes);
+    rebuildWorkspaces();
+    refreshWorkspaceMetadata();
     const unreadChanged = updateSessionUnreadFromWindows(switcherWindows);
     if (unreadChanged) {
       renderSessions();
       updateStatusline();
-      if (paletteState.open) renderPalette();
+      if (paletteState.open) renderPaletteExternal();
     }
     switcherLoadedAt = Date.now();
   })().finally(() => {
@@ -1144,7 +1264,7 @@ async function openSessionContextMenuFlow(session, event) {
     const nowPinned = toggleSessionPinned(session.name);
     sessions = sortSessions(sessions);
     renderSessions();
-    if (paletteState.open) renderPalette();
+    if (paletteState.open) renderPaletteExternal();
     showToast(nowPinned ? `Pinned '${session.name}'` : `Unpinned '${session.name}'`, "success");
     return;
   }
@@ -1159,6 +1279,119 @@ function sessionMatchesQuery(session, queryLower) {
   const name = String(session?.name || "").toLowerCase();
   const cwd = String(sessionCwdByName[session?.name] || "").toLowerCase();
   return name.includes(queryLower) || cwd.includes(queryLower);
+}
+
+function rebuildWorkspaces() {
+  workspaces = buildWorkspaces({
+    sessions,
+    windows: switcherWindows,
+    panes: switcherPanes,
+    settings,
+    healthFor: sessionHealthFor,
+    unreadFor: getSessionUnreadCount,
+    selectedSessions,
+    activeSession,
+  });
+  return workspaces;
+}
+
+function workspaceForSession(sessionName) {
+  return workspaces.find((workspace) => workspace.sessionName === sessionName) || null;
+}
+
+function workspaceMatchesQuery(workspace, queryLower) {
+  if (!queryLower) return true;
+  const haystack = [
+    workspace.title,
+    workspace.sessionName,
+    workspace.cwd,
+    workspace.cwdLabel,
+    workspace.gitBranch,
+    workspace.activeCommand,
+    workspace.latestNotification?.title,
+    workspace.latestNotification?.body,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return haystack.includes(queryLower);
+}
+
+function unreadNotificationCount(sessionName = "") {
+  return normalizeNotifications(settings.notifications).filter(
+    (item) => !item.readAt && (!sessionName || item.sessionName === sessionName),
+  ).length;
+}
+
+function totalUnreadCount() {
+  const tmuxUnread = Object.values(sessionUnreadCounts).reduce((sum, value) => sum + Number(value || 0), 0);
+  return Math.max(tmuxUnread, unreadNotificationCount(""));
+}
+
+async function refreshNotifications() {
+  try {
+    const items = await api.notifications.list();
+    settings.notifications = normalizeNotifications(items);
+    rebuildWorkspaces();
+    renderSessions();
+    renderNotificationPanel();
+    updateUiState();
+    if (paletteState.open) renderPaletteExternal();
+  } catch {
+    // Notification refresh should not interrupt terminal interaction.
+  }
+}
+
+function refreshWorkspaceMetadata({ force = false } = {}) {
+  const now = Date.now();
+  const cwds = [
+    ...new Set(
+      Object.values(sessionCwdByName)
+        .map((cwd) => normalizePath(cwd || ""))
+        .filter(Boolean),
+    ),
+  ].filter((cwd) => {
+    const cached = settings.workspaceMetadataCache?.[cwd];
+    return force || !cached || now - Number(cached.inspectedAt || 0) > 8_000;
+  });
+
+  if (cwds.length === 0) return;
+  api.workspace
+    .inspectAll({ cwds })
+    .then((items) => {
+      const cache = { ...(settings.workspaceMetadataCache || {}) };
+      for (const item of Array.isArray(items) ? items : []) {
+        if (item?.cwd) cache[item.cwd] = item;
+      }
+      settings.workspaceMetadataCache = normalizeWorkspaceMetadataCache(cache);
+      rebuildWorkspaces();
+      renderSessions();
+      if (paletteState.open) renderPaletteExternal();
+    })
+    .catch(() => {});
+}
+
+async function addActivityNotification(sessionName) {
+  const target = String(sessionName || "").trim();
+  if (!target) return;
+  const existingUnread = normalizeNotifications(settings.notifications).some(
+    (item) => item.sessionName === target && !item.readAt && item.source === "tmux-activity",
+  );
+  if (existingUnread) return;
+
+  try {
+    const result = await api.notifications.notify({
+      sessionName: target,
+      title: "Workspace activity",
+      body: "tmux reported new output while this workspace was inactive.",
+      source: "tmux-activity",
+    });
+    if (result?.notification) {
+      settings.notifications = normalizeNotifications([result.notification, ...settings.notifications]);
+    }
+  } catch {
+    // Keep tmux unread counts even if persistence fails.
+  }
 }
 
 function buildDirectoryGroups(query) {
@@ -1191,7 +1424,7 @@ function buildDirectoryGroups(query) {
   }
 
   if (!queryLower) {
-    const output = [...groups];
+    const output = groups.filter((group) => group.sessions.length > 0);
     if (unassigned.sessions.length > 0) output.push(unassigned);
     return output;
   }
@@ -1199,7 +1432,10 @@ function buildDirectoryGroups(query) {
   const filtered = [];
   for (const group of groups) {
     const directoryMatch = `${group.name} ${group.path}`.toLowerCase().includes(queryLower);
-    const matchingSessions = group.sessions.filter((session) => sessionMatchesQuery(session, queryLower));
+    const matchingSessions = group.sessions.filter((session) => {
+      const workspace = workspaceForSession(session.name);
+      return workspace ? workspaceMatchesQuery(workspace, queryLower) : sessionMatchesQuery(session, queryLower);
+    });
     if (!directoryMatch && matchingSessions.length === 0) continue;
     filtered.push({
       ...group,
@@ -1207,7 +1443,10 @@ function buildDirectoryGroups(query) {
     });
   }
 
-  const matchingUnassigned = unassigned.sessions.filter((session) => sessionMatchesQuery(session, queryLower));
+  const matchingUnassigned = unassigned.sessions.filter((session) => {
+    const workspace = workspaceForSession(session.name);
+    return workspace ? workspaceMatchesQuery(workspace, queryLower) : sessionMatchesQuery(session, queryLower);
+  });
   if (matchingUnassigned.length > 0) {
     filtered.push({
       ...unassigned,
@@ -1246,42 +1485,83 @@ async function activateDirectoryPrimaryFlow(group) {
 }
 
 function renderSessionRow(session) {
+  const workspace = workspaceForSession(session.name) || {
+    sessionName: session.name,
+    title: session.name,
+    cwdLabel: sessionCwdByName[session.name] || "",
+    activeCommand: "",
+    gitBranch: "",
+    gitDirty: false,
+    windows: session.windows,
+    panes: 0,
+    unreadCount: getSessionUnreadCount(session.name),
+    latestNotification: null,
+    health: sessionHealthFor(session),
+  };
   const pinned = isSessionPinned(session.name);
-  const unreadCount = getSessionUnreadCount(session.name);
-  const health = sessionHealthFor(session);
+  const unreadCount = Number(workspace.unreadCount || 0);
+  const health = workspace.health || sessionHealthFor(session);
   const row = document.createElement("div");
-  row.className = `session-row ${session.name === activeSession ? "active" : ""}`;
+  row.className =
+    `session-row workspace-row ${session.name === activeSession ? "active" : ""}` +
+    `${unreadCount > 0 ? " has-unread" : ""}`;
   row.dataset.session = session.name;
 
   const main = document.createElement("button");
-  main.className = `session-item ${session.name === activeSession ? "active" : ""} ${pinned ? "pinned" : ""}`;
+  main.className =
+    `session-item workspace-item ${session.name === activeSession ? "active" : ""} ${pinned ? "pinned" : ""}`;
   const tooltip = [sessionTooltipText(session.name)];
   if (health.reason) tooltip.push(`error: ${health.reason}`);
+  if (workspace.latestNotification?.body) tooltip.push(`notification: ${workspace.latestNotification.body}`);
   main.title = tooltip.filter(Boolean).join("\n");
 
-  const dot = document.createElement("span");
-  dot.className = `session-dot ${health.state}`;
+  const top = document.createElement("span");
+  top.className = "workspace-topline";
 
   const name = document.createElement("span");
   name.className = "session-name";
-  name.textContent = displaySessionName(session.name, 20);
+  name.textContent = displaySessionName(workspace.title || session.name, 26);
+
+  const badges = document.createElement("span");
+  badges.className = "workspace-badges";
+
+  const dot = document.createElement("span");
+  dot.className = `session-dot ${health.state}`;
+  badges.appendChild(dot);
+
+  if (pinned) {
+    const pin = document.createElement("span");
+    pin.className = "workspace-pin";
+    pin.textContent = "PIN";
+    badges.appendChild(pin);
+  }
 
   const unread = document.createElement("span");
   unread.className = "session-unread";
   if (unreadCount > 0) {
     unread.textContent = unreadCount > 9 ? "9+" : String(unreadCount);
+    badges.appendChild(unread);
   } else {
     unread.hidden = true;
   }
 
+  top.appendChild(name);
+  top.appendChild(badges);
+
   const meta = document.createElement("span");
   meta.className = "session-meta";
-  meta.textContent = buildSessionRowMeta(session, health);
+  const details = [];
+  if (workspace.gitBranch) details.push(`${workspace.gitBranch}${workspace.gitDirty ? "*" : ""}`);
+  meta.textContent = details.join(" · ");
 
-  main.appendChild(dot);
-  main.appendChild(name);
-  main.appendChild(unread);
-  main.appendChild(meta);
+  main.appendChild(top);
+  if (meta.textContent) main.appendChild(meta);
+  if (workspace.latestNotification) {
+    const notification = document.createElement("span");
+    notification.className = "workspace-notification";
+    notification.textContent = workspace.latestNotification.body || workspace.latestNotification.title;
+    main.appendChild(notification);
+  }
 
   main.addEventListener("click", async () => {
     setSingleSessionSelection(session.name);
@@ -1321,9 +1601,13 @@ function renderSessionRow(session) {
 }
 
 function renderSessions() {
+  rebuildWorkspaces();
   const query = sessionSearch.value.trim();
-  filteredSessions = sessions.filter((session) => sessionMatchesQuery(session, query.toLowerCase()));
-  sessionCount.textContent = String(settings.workingDirectories.length);
+  filteredSessions = sessions.filter((session) => {
+    const workspace = workspaceForSession(session.name);
+    return workspace ? workspaceMatchesQuery(workspace, query.toLowerCase()) : sessionMatchesQuery(session, query.toLowerCase());
+  });
+  sessionCount.textContent = String(workspaces.length);
   sessionList.innerHTML = "";
 
   const groups = buildDirectoryGroups(query);
@@ -1331,7 +1615,7 @@ function renderSessions() {
   if (groups.length === 0) {
     const empty = document.createElement("div");
     empty.className = "session-empty";
-    empty.textContent = query ? "No matching directories or sessions" : "No directories yet";
+    empty.textContent = query ? "No matching workspaces" : "No workspaces yet";
     sessionList.appendChild(empty);
     return;
   }
@@ -1355,26 +1639,14 @@ function renderSessions() {
     const labelWrap = document.createElement("span");
     labelWrap.className = "folder-label";
 
-    if (group.id) {
-      const caret = document.createElement("span");
-      caret.className = "folder-caret";
-      caret.textContent = collapsed ? "▸" : "▾";
-      labelWrap.appendChild(caret);
-    }
-
     const label = document.createElement("span");
     label.className = "folder-name";
     label.textContent = group.name;
     labelWrap.appendChild(label);
     mainBtn.appendChild(labelWrap);
 
-    const count = document.createElement("span");
-    count.className = "folder-count";
-    count.textContent = String(group.sessions.length);
-    mainBtn.appendChild(count);
-
     mainBtn.addEventListener("click", () => {
-      if (!group.id) return;
+      if (!group.id || group.sessions.length === 0) return;
       setSelectedDirectory(group.id);
       setDirectoryCollapsed(group.id, !collapsed);
       renderSessions();
@@ -1402,11 +1674,8 @@ function renderSessions() {
     header.appendChild(mainBtn);
 
     if (group.directory) {
-      const actions = document.createElement("div");
-      actions.className = "folder-row-actions";
-
       const addBtn = document.createElement("button");
-      addBtn.className = "folder-head-btn";
+      addBtn.className = "folder-head-btn folder-inline-add";
       addBtn.type = "button";
       addBtn.title = `New shell session in ${group.name}`;
       addBtn.textContent = "+";
@@ -1417,36 +1686,7 @@ function renderSessions() {
           showToast(error.message || String(error), "error");
         });
       });
-      actions.appendChild(addBtn);
-
-      const codexBtn = document.createElement("button");
-      codexBtn.className = "folder-head-btn";
-      codexBtn.type = "button";
-      codexBtn.title = `New codex session in ${group.name}`;
-      codexBtn.textContent = "C";
-      codexBtn.addEventListener("click", (event) => {
-        event.stopPropagation();
-        setSelectedDirectory(group.id);
-        createSessionForDirectoryFlow(group.directory, { startCodex: true }).catch((error) => {
-          showToast(error.message || String(error), "error");
-        });
-      });
-      actions.appendChild(codexBtn);
-
-      const removeBtn = document.createElement("button");
-      removeBtn.className = "folder-head-btn danger";
-      removeBtn.type = "button";
-      removeBtn.title = `Remove ${group.name}`;
-      removeBtn.textContent = "×";
-      removeBtn.addEventListener("click", (event) => {
-        event.stopPropagation();
-        removeWorkingDirectoryFlow(group.directory).catch((error) => {
-          showToast(error.message || String(error), "error");
-        });
-      });
-      actions.appendChild(removeBtn);
-
-      header.appendChild(actions);
+      header.appendChild(addBtn);
     }
 
     section.appendChild(header);
@@ -1463,16 +1703,93 @@ function renderSessions() {
       body.appendChild(renderSessionRow(session));
     }
 
-    if (group.sessions.length === 0 && group.directory) {
-      const empty = document.createElement("div");
-      empty.className = "session-empty";
-      empty.textContent = "No sessions in this directory yet";
-      body.appendChild(empty);
-    }
-
     section.appendChild(body);
     sessionList.appendChild(section);
   }
+}
+
+function renderNotificationPanel() {
+  if (!notificationPanel || !notificationList) return;
+  const notifications = normalizeNotifications(settings.notifications);
+  const unread = notifications.filter((item) => !item.readAt);
+  notificationPanel.hidden = !settings.workspaceView.notificationPanelOpen;
+  notificationPanelSummary.textContent =
+    unread.length > 0
+      ? `${unread.length} unread across ${new Set(unread.map((item) => item.sessionName)).size} workspaces`
+      : "No unread workspace notifications";
+  notificationList.innerHTML = "";
+
+  if (notifications.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "notification-empty";
+    empty.textContent = "No notifications yet";
+    notificationList.appendChild(empty);
+    return;
+  }
+
+  for (const item of notifications.slice(0, 80)) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `notification-item ${item.readAt ? "read" : "unread"}`;
+
+    const title = document.createElement("span");
+    title.className = "notification-title";
+    title.textContent = item.title || "Workspace notification";
+
+    const meta = document.createElement("span");
+    meta.className = "notification-meta";
+    meta.textContent = `${item.sessionName} · ${relativeAge(item.createdAt)} · ${item.source}`;
+
+    const body = document.createElement("span");
+    body.className = "notification-body";
+    body.textContent = item.body || "";
+
+    row.appendChild(title);
+    row.appendChild(meta);
+    if (body.textContent) row.appendChild(body);
+    row.addEventListener("click", async () => {
+      await openSession(item.sessionName);
+    });
+    notificationList.appendChild(row);
+  }
+}
+
+function setNotificationPanelOpen(open) {
+  settings.workspaceView = {
+    ...normalizeWorkspaceView(settings.workspaceView),
+    notificationPanelOpen: Boolean(open),
+  };
+  scheduleSettingsWrite();
+  renderNotificationPanel();
+}
+
+function openNotificationPanelFlow() {
+  setNotificationPanelOpen(true);
+}
+
+async function clearNotificationsFlow(sessionName = "") {
+  const target = String(sessionName || "").trim();
+  const result = target
+    ? await api.notifications.clear({ sessionName: target })
+    : await api.notifications.clearAll();
+  settings.notifications = normalizeNotifications(result?.notifications || []);
+  rebuildWorkspaces();
+  renderSessions();
+  renderNotificationPanel();
+  updateUiState();
+  if (paletteState.open) renderPaletteExternal();
+  showToast(target ? `Cleared notifications for '${target}'` : "Cleared notifications", "success");
+}
+
+async function jumpToLatestUnreadFlow() {
+  const latest = normalizeNotifications(settings.notifications).find((item) => !item.readAt);
+  if (!latest) {
+    showToast("No unread notifications", "error");
+    return;
+  }
+  setSingleSessionSelection(latest.sessionName);
+  await openSession(latest.sessionName);
+  setNotificationPanelOpen(true);
 }
 
 async function closeActivePty() {
@@ -1505,6 +1822,11 @@ async function openSession(name) {
   terminal.clear();
 
   activeSession = name;
+  settings.workspaceView = {
+    ...normalizeWorkspaceView(settings.workspaceView),
+    activeWorkspace: name,
+  };
+  scheduleSettingsWrite();
   const activeDirectoryId = matchedDirectoryIdForSession(name);
   if (activeDirectoryId) {
     setSelectedDirectory(activeDirectoryId);
@@ -1538,6 +1860,7 @@ async function openSession(name) {
 
   await refreshWindows();
   void loadSwitcherData({ force: true }).catch(() => {});
+  refreshWorkspaceMetadata({ force: true });
   updateUiState();
 }
 
@@ -1554,6 +1877,8 @@ async function refreshSessionsInternal() {
   switcherPanes = Array.isArray(allPanes) ? allPanes : [];
   switcherWindows = Array.isArray(allWindows) ? allWindows : [];
   rebuildSessionMetaFromPanes(switcherPanes);
+  rebuildWorkspaces();
+  refreshWorkspaceMetadata();
   syncSessionRestoreSnapshots(sessions);
   updateSessionUnreadFromWindows(switcherWindows);
   switcherLoadedAt = Date.now();
@@ -1567,6 +1892,7 @@ async function refreshSessionsInternal() {
     windows = [];
     renderWindowTabs();
     renderSessions();
+    renderNotificationPanel();
     updateUiState();
     showNoSessionTerminalState();
     scheduleSettingsWrite();
@@ -1574,7 +1900,9 @@ async function refreshSessionsInternal() {
   }
 
   if (!activeSession || !byName(activeSession)) {
-    await openSession(sessions[0].name);
+    const savedActive = String(settings.workspaceView?.activeWorkspace || "");
+    const nextActive = savedActive && byName(savedActive) ? savedActive : sessions[0].name;
+    await openSession(nextActive);
     renderSessions();
     updateUiState();
     void loadSwitcherData({ force: true }).catch(() => {});
@@ -1593,6 +1921,7 @@ async function refreshSessionsInternal() {
 
   await refreshWindows();
   renderSessions();
+  renderNotificationPanel();
   updateUiState();
   scheduleSettingsWrite();
 }
@@ -1807,7 +2136,7 @@ function togglePinForSelectedSessionsFlow() {
   sessions = sortSessions(sessions);
   renderSessions();
   updateUiState();
-  if (paletteState.open) renderPalette();
+  if (paletteState.open) renderPaletteExternal();
 }
 
 async function closeSelectedSessionsFlow() {
@@ -1887,7 +2216,7 @@ async function runSessionQuickActionFlow(sessionName, action) {
     markSessionOutput(target);
     scheduleHealthRefresh();
     renderSessions();
-    if (paletteState.open) renderPalette();
+    if (paletteState.open) renderPaletteExternal();
   }).catch((error) => {
     markSessionError(target, error.message || String(error));
     scheduleHealthRefresh();
@@ -1954,14 +2283,14 @@ async function editSessionQuickActionsFlow(sessionName = activeSession) {
   if (!normalized) {
     delete settings.sessionActions[target];
     scheduleSettingsWrite();
-    if (paletteState.open) renderPalette();
+    if (paletteState.open) renderPaletteExternal();
     showToast(`Cleared quick actions for '${target}'`, "success");
     return;
   }
 
   settings.sessionActions[target] = normalized;
   scheduleSettingsWrite();
-  if (paletteState.open) renderPalette();
+  if (paletteState.open) renderPaletteExternal();
   showToast(`Saved quick actions for '${target}'`, "success");
 }
 
@@ -2031,7 +2360,7 @@ async function createPresetFromActiveFlow() {
     nextPreset,
   ]);
   scheduleSettingsWrite();
-  if (paletteState.open) renderPalette();
+  if (paletteState.open) renderPaletteExternal();
   showToast(`Saved preset '${name}'`, "success");
 }
 
@@ -2082,7 +2411,7 @@ async function deletePresetFlow(preset) {
 
   settings.presets = settings.presets.filter((item) => item.id !== preset.id);
   scheduleSettingsWrite();
-  if (paletteState.open) renderPalette();
+  if (paletteState.open) renderPaletteExternal();
   showToast(`Deleted preset '${preset.name}'`, "success");
 }
 
@@ -2497,23 +2826,24 @@ function wheelDeltaToLineCount(event) {
 }
 
 function shouldInterceptTerminalWheel(event) {
-  if (!activeSession) return false;
-  if (event.ctrlKey || event.metaKey) return false;
+  if (!activeSession) return 0;
+  if (event.ctrlKey || event.metaKey) return 0;
 
   const lines = wheelDeltaToLineCount(event);
-  if (lines === 0) return false;
+  if (lines === 0) return 0;
 
-  event.preventDefault();
-  event.stopPropagation();
-  api.tmux.scrollHistory({ session: activeSession, lines }).catch(() => {});
-  return true;
+  return lines;
 }
 
 terminalHost.addEventListener(
   "wheel",
   (event) => {
-    if (shouldInterceptTerminalWheel(event)) {
+    const lines = shouldInterceptTerminalWheel(event);
+    if (lines) {
+      event.preventDefault();
+      event.stopPropagation();
       event.stopImmediatePropagation();
+      api.tmux.scrollHistory({ session: activeSession, lines }).catch(() => {});
     }
   },
   { passive: false, capture: true },
@@ -2591,18 +2921,6 @@ sessionSearch.addEventListener("blur", () => {
   }
 });
 
-paletteInput.addEventListener("input", () => {
-  paletteState.query = paletteInput.value;
-  paletteState.selected = 0;
-  renderPalette();
-});
-
-palette.addEventListener("pointerdown", (event) => {
-  if (event.target === palette) {
-    closePalette();
-  }
-});
-
 dockNewBtn.addEventListener("click", () => {
   openPalette("switch");
 });
@@ -2629,32 +2947,18 @@ dockPaletteBtn.addEventListener("click", () => {
   openPalette("all");
 });
 
-sheetCancelBtn.addEventListener("click", () => {
-  closeSheet({ ok: false });
+themeToggle?.addEventListener("change", () => {
+  toggleAppearanceTheme();
 });
 
-sheetOverlay.addEventListener("pointerdown", (event) => {
-  if (event.target === sheetOverlay) {
-    closeSheet({ ok: false });
-  }
+closeNotificationPanelBtn?.addEventListener("click", () => {
+  setNotificationPanelOpen(false);
 });
 
-sheetForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  if (!sheetState) return;
-
-  if (sheetState.withInput) {
-    const value = sheetInput.value;
-    const error = sheetState.validate ? sheetState.validate(value) : "";
-    if (error) {
-      showToast(error, "error");
-      return;
-    }
-    closeSheet({ ok: true, value });
-    return;
-  }
-
-  closeSheet({ ok: true });
+clearNotificationsBtn?.addEventListener("click", () => {
+  clearNotificationsFlow("").catch((error) => {
+    showToast(error.message || String(error), "error");
+  });
 });
 
 closeBtn.addEventListener("click", () => api.window.close());
@@ -2665,7 +2969,7 @@ window.addEventListener("resize", debounce(resizePty, 100));
 
 window.addEventListener("pointerdown", (event) => {
   if (!paletteState.open) return;
-  if (palette.contains(event.target)) return;
+  if (paletteOverlay?.contains(event.target)) return;
   closePalette();
 });
 
@@ -2693,7 +2997,7 @@ window.addEventListener("keydown", async (event) => {
       event.preventDefault();
       if (paletteState.items.length > 0) {
         paletteState.selected = (paletteState.selected + 1) % paletteState.items.length;
-        renderPalette();
+        renderPaletteExternal();
       }
       return;
     }
@@ -2703,7 +3007,7 @@ window.addEventListener("keydown", async (event) => {
       if (paletteState.items.length > 0) {
         paletteState.selected =
           (paletteState.selected - 1 + paletteState.items.length) % paletteState.items.length;
-        renderPalette();
+        renderPaletteExternal();
       }
       return;
     }
@@ -2743,6 +3047,24 @@ window.addEventListener("keydown", async (event) => {
     return;
   }
 
+  if (cmdOrCtrl && event.shiftKey && event.key.toLowerCase() === "t") {
+    event.preventDefault();
+    toggleAppearanceTheme();
+    return;
+  }
+
+  if (cmdOrCtrl && event.shiftKey && event.key.toLowerCase() === "u") {
+    event.preventDefault();
+    await jumpToLatestUnreadFlow();
+    return;
+  }
+
+  if (cmdOrCtrl && event.shiftKey && event.key.toLowerCase() === "n") {
+    event.preventDefault();
+    openNotificationPanelFlow();
+    return;
+  }
+
   if (event.altKey && event.shiftKey && event.key === "ArrowLeft") {
     event.preventDefault();
     cycleSession(-1);
@@ -2764,12 +3086,6 @@ window.addEventListener("keydown", async (event) => {
   if (event.key === "Delete" && activeSession) {
     event.preventDefault();
     await closeActiveSessionFlow();
-    return;
-  }
-
-  if (cmdOrCtrl && event.shiftKey && event.key.toLowerCase() === "n") {
-    event.preventDefault();
-    await createSessionFlow({ custom: false });
     return;
   }
 
@@ -2835,6 +3151,10 @@ async function loadSettings() {
       },
       lastSort: loaded?.lastSort === "name" ? "name" : "manual",
       sessionActions,
+      notifications: normalizeNotifications(loaded?.notifications),
+      workspaceMetadataCache: normalizeWorkspaceMetadataCache(loaded?.workspaceMetadataCache),
+      workspaceView: normalizeWorkspaceView(loaded?.workspaceView),
+      appearanceTheme: normalizeAppearanceTheme(loaded?.appearanceTheme),
     };
   } catch {
     settings = { ...defaultSettings };
@@ -2843,6 +3163,7 @@ async function loadSettings() {
 
 async function init() {
   await loadSettings();
+  applyAppearanceTheme();
   
   // Initialize palette module with DOM elements and state accessors
   initPalette({
@@ -2868,6 +3189,7 @@ async function init() {
     getSelectedDirectoryId: () => selectedDirectoryId,
     getSwitcherWindows: () => switcherWindows,
     getSwitcherPanes: () => switcherPanes,
+    getWorkspaces: () => workspaces,
     
     // Functions
     showToast,
@@ -2908,6 +3230,10 @@ async function init() {
     switchToWindowFlow,
     switchToPaneFlow,
     openSession,
+    openNotificationPanelFlow,
+    clearNotificationsFlow,
+    jumpToLatestUnreadFlow,
+    toggleAppearanceTheme,
   });
   
   setMode("Normal");
@@ -2934,7 +3260,12 @@ async function init() {
     refreshSessions().catch(() => {});
   }, 2500);
 
+  setInterval(() => {
+    refreshNotifications().catch(() => {});
+  }, 5000);
+
   try {
+    await refreshNotifications();
     await refreshSessions();
   } catch (error) {
     terminal.write(`\r\n[tmux error] ${error.message}\r\n`);

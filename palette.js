@@ -371,13 +371,14 @@ function recentSessionNames(limit = 2) {
 }
 
 function sectionTitleForType(type) {
-  if (type === "action") return "Actions";
+  if (type === "action") return "App Commands";
+  if (type === "notification") return "Notifications";
   if (type === "new-session") return "New";
   if (type === "template") return "Templates";
   if (type === "preset") return "Presets";
   if (type === "preset-delete") return "Preset Admin";
   if (type === "session-action") return "Quick Actions";
-  if (type === "session") return "Sessions";
+  if (type === "session") return "Workspaces";
   if (type === "window") return "Windows";
   if (type === "pane") return "Panes";
   return type;
@@ -399,11 +400,12 @@ function typeOrderForMode(mode) {
     };
   }
   return {
-    action: 0,
-    "session-action": 1,
-    preset: 2,
-    "preset-delete": 3,
-    session: 4,
+    notification: 0,
+    action: 1,
+    "session-action": 2,
+    preset: 3,
+    "preset-delete": 4,
+    session: 5,
   };
 }
 
@@ -502,23 +504,45 @@ function getActionItems() {
   const isSessionPinned = deps.isSessionPinned || (() => false);
   const actions = [
     {
+      type: "notification",
+      id: "notifications-open",
+      label: "Notifications: Open Panel",
+      meta: "Ctrl+Shift+N",
+      run: async () => deps.openNotificationPanelFlow?.(),
+    },
+    {
+      type: "notification",
+      id: "notifications-jump-unread",
+      label: "Notifications: Jump to Latest Unread",
+      meta: "Ctrl+Shift+U",
+      run: async () => deps.jumpToLatestUnreadFlow?.(),
+    },
+    {
+      type: "notification",
+      id: "notifications-clear-active",
+      label: "Notifications: Clear Active Workspace",
+      meta: activeSession ? activeSession : "No active workspace",
+      run: async () => deps.clearNotificationsFlow?.(activeSession),
+      disabled: !activeSession,
+    },
+    {
       type: "action",
       id: "new",
-      label: "New Session...",
+      label: "Workspace: New...",
       meta: `${primaryModifierLabel}+N`,
       run: async () => openPalette("new"),
     },
     {
       type: "action",
       id: "new-custom",
-      label: "Quick Named Session",
+      label: "Workspace: Quick Named",
       meta: "Skip template picker",
       run: async () => deps.createSessionFlow?.({ custom: true }),
     },
     {
       type: "action",
       id: "rename",
-      label: "Rename Session",
+      label: "Workspace: Rename",
       meta: "F2",
       run: async () => deps.renameActiveSessionFlow?.(),
       disabled: !activeSession,
@@ -558,8 +582,8 @@ function getActionItems() {
     {
       type: "action",
       id: "toggle-pin",
-      label: activeSession && isSessionPinned(activeSession) ? "Unpin Active Session" : "Pin Active Session",
-      meta: "Keep session on top",
+      label: activeSession && isSessionPinned(activeSession) ? "Workspace: Unpin Active" : "Workspace: Pin Active",
+      meta: "Keep workspace on top",
       run: async () => {
         if (!activeSession) return;
         const nowPinned = deps.toggleSessionPinned?.(activeSession);
@@ -572,7 +596,7 @@ function getActionItems() {
     {
       type: "action",
       id: "close",
-      label: "Close Session",
+      label: "Workspace: Close",
       meta: "Delete",
       run: async () => deps.closeActiveSessionFlow?.(),
       disabled: !activeSession,
@@ -594,9 +618,16 @@ function getActionItems() {
     },
     {
       type: "action",
+      id: "toggle-theme",
+      label: "Toggle Light/Dark Mode",
+      meta: "Ctrl+Shift+T",
+      run: async () => deps.toggleAppearanceTheme?.(),
+    },
+    {
+      type: "action",
       id: "folder-create",
       label: "Add Working Directory",
-      meta: "Manage directory sidebar",
+      meta: "Add workspace group",
       run: async () => deps.createWorkingDirectoryFlow?.(),
     },
     {
@@ -701,7 +732,7 @@ function getSessionItems() {
       type: "session",
       id: `session:${session.name}`,
       sessionName: session.name,
-      label: `Session: ${displaySessionName(session.name, 34)}`,
+      label: `Workspace: ${displaySessionName(session.name, 34)}`,
       meta: buildSessionPaletteMeta(session, health, info, unread),
       unread,
       pinned: isSessionPinned(session.name),
@@ -712,6 +743,7 @@ function getSessionItems() {
 }
 
 export function buildSessionPaletteMeta(session, health, info, unread) {
+  const workspace = (deps.getWorkspaces?.() || []).find((item) => item.sessionName === session.name);
   const command = String(info?.command || "").toLowerCase();
   const showCommand = command && !["bash", "zsh", "fish", "sh"].includes(command);
   const isSessionPinned = deps.isSessionPinned || (() => false);
@@ -719,8 +751,10 @@ export function buildSessionPaletteMeta(session, health, info, unread) {
   if (isSessionPinned(session.name)) parts.push("Pinned");
   if (unread > 0) parts.push(`${unread} new`);
   parts.push(`${session.windows} windows`);
+  if (workspace?.gitBranch) parts.push(`${workspace.gitBranch}${workspace.gitDirty ? "*" : ""}`);
   if (info?.cwd) parts.push(truncateMiddle(info.cwd, 30));
   if (showCommand) parts.push(info.command);
+  if (workspace?.latestNotification?.body) parts.push(truncateMiddle(workspace.latestNotification.body, 32));
   const age = sessionFreshnessAge(session.name, health);
   if (age) parts.push(age);
   if (health.reason && health.state === "error") parts.push(truncateMiddle(health.reason, 32));

@@ -18,6 +18,14 @@ const defaultSettings = {
   lastSort: "manual",
   sessionRecency: {},
   sessionActions: {},
+  notifications: [],
+  workspaceMetadataCache: {},
+  workspaceView: {
+    activeWorkspace: "",
+    sidebarWidth: 282,
+    notificationPanelOpen: false,
+  },
+  appearanceTheme: "light",
 };
 
 // Canonical versions of these utility functions live in utils.js (ES module for renderer).
@@ -180,6 +188,81 @@ function normalizeSessionRecencyMap(rawMap) {
   return output;
 }
 
+function normalizeNotifications(items) {
+  if (!Array.isArray(items)) return [];
+  const output = [];
+  const seen = new Set();
+  for (const entry of items) {
+    const id = String(entry?.id || "").trim();
+    const sessionName = String(entry?.sessionName || "").trim();
+    if (!id || !sessionName || seen.has(id)) continue;
+    seen.add(id);
+    output.push({
+      id,
+      sessionName,
+      paneId: String(entry?.paneId || "").trim(),
+      title: String(entry?.title || "Notification").trim() || "Notification",
+      body: String(entry?.body || "").trim(),
+      source: String(entry?.source || "app").trim() || "app",
+      createdAt: Number.isFinite(Number(entry?.createdAt)) ? Number(entry.createdAt) : Date.now(),
+      readAt: Number.isFinite(Number(entry?.readAt)) && Number(entry.readAt) > 0
+        ? Number(entry.readAt)
+        : 0,
+    });
+  }
+  return output.sort((a, b) => b.createdAt - a.createdAt).slice(0, 500);
+}
+
+function normalizeWorkspaceMetadataCache(rawMap) {
+  const output = {};
+  if (!rawMap || typeof rawMap !== "object") return output;
+  for (const [rawPath, rawMeta] of Object.entries(rawMap)) {
+    const cwd = normalizePath(rawPath || "");
+    if (!cwd || !rawMeta || typeof rawMeta !== "object") continue;
+    output[cwd] = {
+      cwd,
+      gitBranch: String(rawMeta.gitBranch || "").trim(),
+      gitDirty: Boolean(rawMeta.gitDirty),
+      inspectedAt: Number.isFinite(Number(rawMeta.inspectedAt)) ? Number(rawMeta.inspectedAt) : 0,
+      ok: rawMeta.ok !== false,
+    };
+  }
+  return output;
+}
+
+function normalizeWorkspaceView(rawView) {
+  const view = rawView && typeof rawView === "object" ? rawView : {};
+  const sidebarWidth = Number(view.sidebarWidth);
+  return {
+    activeWorkspace: String(view.activeWorkspace || "").trim(),
+    sidebarWidth: Number.isFinite(sidebarWidth) ? Math.max(220, Math.min(520, Math.trunc(sidebarWidth))) : 282,
+    notificationPanelOpen: Boolean(view.notificationPanelOpen),
+  };
+}
+
+function normalizeAppearanceTheme(value) {
+  return value === "dark" ? "dark" : "light";
+}
+
+function deepMerge(target, source) {
+  const result = { ...target };
+  for (const key of Object.keys(source)) {
+    if (
+      source[key] &&
+      typeof source[key] === "object" &&
+      !Array.isArray(source[key]) &&
+      target[key] &&
+      typeof target[key] === "object" &&
+      !Array.isArray(target[key])
+    ) {
+      result[key] = deepMerge(target[key], source[key]);
+    } else {
+      result[key] = source[key];
+    }
+  }
+  return result;
+}
+
 function settingsFilePath() {
   return path.join(app.getPath("userData"), "tmux-chrome.settings.json");
 }
@@ -232,6 +315,10 @@ async function readSettings() {
       lastSort: parsed?.lastSort === "name" ? "name" : "manual",
       sessionRecency: normalizeSessionRecencyMap(parsed?.sessionRecency),
       sessionActions: normalizeSessionActionsMap(parsed?.sessionActions),
+      notifications: normalizeNotifications(parsed?.notifications),
+      workspaceMetadataCache: normalizeWorkspaceMetadataCache(parsed?.workspaceMetadataCache),
+      workspaceView: normalizeWorkspaceView(parsed?.workspaceView),
+      appearanceTheme: normalizeAppearanceTheme(parsed?.appearanceTheme),
     };
   } catch {
     return { ...defaultSettings };
@@ -280,6 +367,10 @@ async function writeSettings(next) {
     lastSort: merged.lastSort === "name" ? "name" : "manual",
     sessionRecency: normalizeSessionRecencyMap(merged.sessionRecency),
     sessionActions: normalizeSessionActionsMap(merged.sessionActions),
+    notifications: normalizeNotifications(merged.notifications),
+    workspaceMetadataCache: normalizeWorkspaceMetadataCache(merged.workspaceMetadataCache),
+    workspaceView: normalizeWorkspaceView(merged.workspaceView),
+    appearanceTheme: normalizeAppearanceTheme(merged.appearanceTheme),
   };
 
   await fs.mkdir(path.dirname(file), { recursive: true });
@@ -469,6 +560,31 @@ async function activePaneInfoForSession(session) {
   };
 }
 
+async function inspectWorkspaceCwd(cwdInput) {
+  const cwd = normalizePath(cwdInput || "");
+  if (!cwd) return { cwd: "", gitBranch: "", gitDirty: false, inspectedAt: Date.now(), ok: false };
+
+  const execGit = (args) =>
+    new Promise((resolve) => {
+      execFile("git", ["-C", cwd, ...args], { encoding: "utf8" }, (_error, stdout) => {
+        resolve((stdout || "").trim());
+      });
+    });
+
+  const [branch, status] = await Promise.all([
+    execGit(["branch", "--show-current"]),
+    execGit(["status", "--porcelain"]),
+  ]);
+
+  return {
+    cwd,
+    gitBranch: String(branch || ""),
+    gitDirty: Boolean(String(status || "").trim()),
+    inspectedAt: Date.now(),
+    ok: true,
+  };
+}
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1500,
@@ -519,10 +635,7 @@ ipcMain.handle("app:settings:read", async () => readSettings());
 
 ipcMain.handle("app:settings:write", async (_event, payload = {}) => {
   const existing = await readSettings();
-  const merged = {
-    ...existing,
-    ...(payload || {}),
-  };
+  const merged = deepMerge(existing, payload || {});
   await writeSettings(merged);
   return { ok: true };
 });
@@ -569,6 +682,85 @@ ipcMain.handle("app:pick-directory", async (event, payload = {}) => {
       path: "",
     };
   }
+});
+
+ipcMain.handle("notifications:list", async () => {
+  const settings = await readSettings();
+  return normalizeNotifications(settings.notifications);
+});
+
+ipcMain.handle("notifications:notify", async (_event, payload = {}) => {
+  const sessionName = String(payload.sessionName || "").trim();
+  if (!sessionName) {
+    return { ok: false, message: "No session provided" };
+  }
+
+  const settings = await readSettings();
+  const notification = {
+    id: crypto.randomUUID(),
+    sessionName,
+    paneId: String(payload.paneId || "").trim(),
+    title: String(payload.title || "Workspace notification").trim() || "Workspace notification",
+    body: String(payload.body || "").trim(),
+    source: String(payload.source || "app").trim() || "app",
+    createdAt: Date.now(),
+    readAt: 0,
+  };
+  await writeSettings({
+    ...settings,
+    notifications: normalizeNotifications([notification, ...(settings.notifications || [])]),
+  });
+  return { ok: true, notification };
+});
+
+ipcMain.handle("notifications:clear", async (_event, payload = {}) => {
+  const sessionName = String(payload.sessionName || "").trim();
+  const id = String(payload.id || "").trim();
+  const now = Date.now();
+  const settings = await readSettings();
+  const notifications = normalizeNotifications(settings.notifications).map((item) => {
+    if (id && item.id !== id) return item;
+    if (!id && sessionName && item.sessionName !== sessionName) return item;
+    if (!id && !sessionName) return item;
+    return { ...item, readAt: item.readAt || now };
+  });
+  await writeSettings({ ...settings, notifications });
+  return { ok: true, notifications };
+});
+
+ipcMain.handle("notifications:clear-all", async () => {
+  const settings = await readSettings();
+  const now = Date.now();
+  const notifications = normalizeNotifications(settings.notifications).map((item) => ({
+    ...item,
+    readAt: item.readAt || now,
+  }));
+  await writeSettings({ ...settings, notifications });
+  return { ok: true, notifications };
+});
+
+ipcMain.handle("workspace:inspect", async (_event, payload = {}) => {
+  const meta = await inspectWorkspaceCwd(payload.cwd || "");
+  const settings = await readSettings();
+  const workspaceMetadataCache = {
+    ...(settings.workspaceMetadataCache || {}),
+    ...(meta.cwd ? { [meta.cwd]: meta } : {}),
+  };
+  await writeSettings({ ...settings, workspaceMetadataCache });
+  return meta;
+});
+
+ipcMain.handle("workspace:inspect-all", async (_event, payload = {}) => {
+  const cwdItems = Array.isArray(payload?.cwds) ? payload.cwds : [];
+  const unique = [...new Set(cwdItems.map((item) => normalizePath(item || "")).filter(Boolean))].slice(0, 40);
+  const entries = await Promise.all(unique.map((cwd) => inspectWorkspaceCwd(cwd)));
+  const settings = await readSettings();
+  const workspaceMetadataCache = { ...(settings.workspaceMetadataCache || {}) };
+  for (const entry of entries) {
+    if (entry.cwd) workspaceMetadataCache[entry.cwd] = entry;
+  }
+  await writeSettings({ ...settings, workspaceMetadataCache });
+  return entries;
 });
 
 ipcMain.handle("ui:session-context-menu", async (event, payload = {}) => {

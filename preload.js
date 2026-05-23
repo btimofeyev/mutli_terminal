@@ -30,6 +30,16 @@ contextBridge.exposeInMainWorld("tmuxChrome", {
     writeClipboard: (payload) => ipcRenderer.invoke("app:clipboard:write", payload),
     pickDirectory: (payload) => ipcRenderer.invoke("app:pick-directory", payload),
   },
+  notifications: {
+    list: () => ipcRenderer.invoke("notifications:list"),
+    clear: (payload) => ipcRenderer.invoke("notifications:clear", payload),
+    clearAll: () => ipcRenderer.invoke("notifications:clear-all"),
+    notify: (payload) => ipcRenderer.invoke("notifications:notify", payload),
+  },
+  workspace: {
+    inspect: (payload) => ipcRenderer.invoke("workspace:inspect", payload),
+    inspectAll: (payload) => ipcRenderer.invoke("workspace:inspect-all", payload),
+  },
   ui: {
     sessionContextMenu: (payload) => ipcRenderer.invoke("ui:session-context-menu", payload),
   },

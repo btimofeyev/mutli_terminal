@@ -6,7 +6,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron .",
-    "check": "node --check main.js"
+    "check": "node --check main.js && node --check preload.js && node --input-type=module --check < renderer.js && node --input-type=module --check < palette.js && node --input-type=module --check < workspace-model.js"
   },
   "keywords": [
     "tmux",
@@ -20,5 +20,8 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "node-pty": "^1.1.0"
+  },
+  "devDependencies": {
+    "electron": "^24.8.8"
   }
 }
