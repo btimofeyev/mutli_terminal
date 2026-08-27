@@ -11,6 +11,7 @@ const defaultSettings = {
   pinnedSessions: [],
   presets: [],
   workingDirectories: [],
+  hiddenDirectories: [],
   directoryLastActiveSession: {},
   sessionRestoreSnapshots: [],
   sessionOrder: [],
@@ -24,8 +25,9 @@ const defaultSettings = {
     activeWorkspace: "",
     sidebarWidth: 282,
     notificationPanelOpen: false,
+    layout: "single",
   },
-  appearanceTheme: "light",
+  appearanceTheme: "dark",
 };
 
 // Canonical versions of these utility functions live in utils.js (ES module for renderer).
@@ -80,6 +82,11 @@ function normalizeWorkingDirectories(items) {
   }
 
   return output;
+}
+
+function normalizeHiddenDirectories(raw) {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.map((item) => normalizePath(item)).filter(Boolean))];
 }
 
 function normalizeCollapsedDirectories(items, validIds) {
@@ -233,10 +240,12 @@ function normalizeWorkspaceMetadataCache(rawMap) {
 function normalizeWorkspaceView(rawView) {
   const view = rawView && typeof rawView === "object" ? rawView : {};
   const sidebarWidth = Number(view.sidebarWidth);
+  const layout = String(view.layout || "single");
   return {
     activeWorkspace: String(view.activeWorkspace || "").trim(),
     sidebarWidth: Number.isFinite(sidebarWidth) ? Math.max(220, Math.min(520, Math.trunc(sidebarWidth))) : 282,
     notificationPanelOpen: Boolean(view.notificationPanelOpen),
+    layout: layout === "side" || layout === "stack" ? layout : "single",
   };
 }
 
@@ -300,6 +309,7 @@ async function readSettings() {
             .filter((preset) => preset.id && preset.name && preset.cwd)
         : [],
       workingDirectories,
+      hiddenDirectories: normalizeHiddenDirectories(parsed?.hiddenDirectories),
       sessionRestoreSnapshots: normalizeSessionRestoreSnapshots(parsed?.sessionRestoreSnapshots),
       sessionOrder: Array.isArray(parsed?.sessionOrder)
         ? [...new Set(parsed.sessionOrder.map((name) => String(name || "").trim()).filter(Boolean))]
@@ -352,6 +362,7 @@ async function writeSettings(next) {
             .filter((preset) => preset.id && preset.name && preset.cwd)
       : [],
     workingDirectories,
+    hiddenDirectories: normalizeHiddenDirectories(merged.hiddenDirectories),
     sessionRestoreSnapshots: normalizeSessionRestoreSnapshots(merged.sessionRestoreSnapshots),
     sessionOrder: Array.isArray(merged.sessionOrder)
       ? [...new Set(merged.sessionOrder.map((name) => String(name || "").trim()).filter(Boolean))]
@@ -393,6 +404,7 @@ function parseSessions(text) {
         created: Number(created || 0),
       };
     })
+    .filter((session) => !String(session.name || "").startsWith("tmxview-"))
     .sort((a, b) => {
       if (a.created !== b.created) return a.created - b.created;
       return a.name.localeCompare(b.name);
@@ -434,6 +446,7 @@ function parseAllWindows(text) {
         activity: activity === "1",
       };
     })
+    .filter((win) => !String(win.session || "").startsWith("tmxview-"))
     .sort((a, b) => {
       const bySession = a.session.localeCompare(b.session);
       if (bySession !== 0) return bySession;
@@ -448,7 +461,7 @@ function parsePanes(text) {
     .map((line) => line.trim())
     .filter(Boolean)
     .map((line) => {
-      const [session, windowIndex, windowName, paneIndex, paneId, active, command, cwd] =
+      const [session, windowIndex, windowName, paneIndex, paneId, active, command, cwd, startCommand, alternateOn] =
         line.split("\t");
       return {
         session: session || "",
@@ -459,8 +472,11 @@ function parsePanes(text) {
         active: active === "1",
         command: command || "",
         cwd: cwd || "",
+        startCommand: startCommand || "",
+        alternateOn: alternateOn === "1",
       };
     })
+    .filter((pane) => !String(pane.session || "").startsWith("tmxview-"))
     .sort((a, b) => {
       const bySession = a.session.localeCompare(b.session);
       if (bySession !== 0) return bySession;
@@ -535,29 +551,39 @@ async function activePaneForSession(session) {
   return out || "";
 }
 
-async function activePaneInfoForSession(session) {
+async function activePaneInfoForSession(session, windowIndex) {
   if (!session) return null;
+  const index = Number(windowIndex);
+  const target =
+    Number.isFinite(index) && index > 0 ? `${session}:${index}` : session;
   const out = await runTmux(
     [
       "display-message",
       "-p",
       "-t",
-      session,
-      "#{pane_id}\t#{pane_current_path}\t#{pane_current_command}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{?pane_in_mode,1,0}",
+      target,
+      "#{pane_id}\t#{pane_current_path}\t#{pane_current_command}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{?pane_in_mode,1,0}\t#{alternate_on}",
     ],
     { allowError: true },
   );
   if (!out) return null;
-  const [paneId, cwd, command, windowIndex, windowName, paneIndex, inMode] = out.split("\t");
+  const [paneId, cwd, command, paneWindowIndex, windowName, paneIndex, inMode, alternateOn] = out.split("\t");
   return {
     paneId: paneId || "",
     cwd: cwd || "",
     command: command || "",
-    windowIndex: Number(windowIndex || 0),
+    windowIndex: Number(paneWindowIndex || 0),
     windowName: windowName || "",
     paneIndex: Number(paneIndex || 0),
     inMode: inMode === "1",
+    alternateOn: alternateOn === "1",
   };
+}
+
+async function applySessionClientOptions(session) {
+  const target = String(session || "").trim();
+  if (!target) return;
+  await runTmux(["set-option", "-t", target, "window-size", "smallest"], { allowError: true });
 }
 
 async function inspectWorkspaceCwd(cwdInput) {
@@ -591,7 +617,7 @@ function createWindow() {
     height: 940,
     minWidth: 980,
     minHeight: 620,
-    backgroundColor: "#111317",
+    backgroundColor: "#10151c",
     frame: false,
     titleBarStyle: "hidden",
     autoHideMenuBar: true,
@@ -655,6 +681,27 @@ ipcMain.handle("app:clipboard:write", async (_event, payload = {}) => {
   } catch (error) {
     return { ok: false, message: String(error?.message || error || "clipboard write failed") };
   }
+});
+
+ipcMain.handle("app:discover-directories", async () => {
+  const roots = [path.join(os.homedir(), "Projects"), path.join(os.homedir(), "Work")];
+  const found = [];
+  for (const root of roots) {
+    let entries = [];
+    try {
+      entries = await fs.readdir(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || String(entry.name || "").startsWith(".")) continue;
+      found.push({
+        name: entry.name,
+        path: path.join(root, entry.name),
+      });
+    }
+  }
+  return found;
 });
 
 ipcMain.handle("app:pick-directory", async (event, payload = {}) => {
@@ -871,8 +918,26 @@ ipcMain.handle("tmux:rename-session", async (_event, payload = {}) => {
 ipcMain.handle("tmux:kill-session", async (_event, payload = {}) => {
   const name = String(payload.name || "");
   await runTmux(["kill-session", "-t", name], { allowError: true });
+  if (name && !name.startsWith("tmxview-")) {
+    await runTmux(["kill-session", "-t", `tmxview-${name}`], { allowError: true });
+  }
   const remaining = await listSessions();
   return { ok: true, removed: name, remainingCount: remaining.length };
+});
+
+ipcMain.handle("tmux:ensure-view-session", async (_event, payload = {}) => {
+  const source = String(payload.session || "").trim();
+  if (!source) return { ok: false, message: "No session" };
+  const view = `tmxview-${source}`;
+  if (await sessionExists(view)) {
+    await applySessionClientOptions(source);
+    await applySessionClientOptions(view);
+    return { ok: true, session: view };
+  }
+  await runTmux(["new-session", "-d", "-t", source, "-s", view]);
+  await applySessionClientOptions(source);
+  await applySessionClientOptions(view);
+  return { ok: true, session: view };
 });
 
 ipcMain.handle("tmux:reset-window", async (_event, payload = {}) => {
@@ -933,13 +998,38 @@ ipcMain.handle("tmux:select-window", async (_event, payload = {}) => {
   return { ok: true };
 });
 
+ipcMain.handle("tmux:new-window", async (_event, payload = {}) => {
+  const session = String(payload.session || "").trim();
+  const cwd = normalizePath(payload.cwd || "");
+  const name = String(payload.name || "").trim();
+  if (!session) {
+    return { ok: false, message: "No active session" };
+  }
+  const args = ["new-window", "-a", "-t", `${session}:`, "-P", "-F", "#{window_index}\t#{window_name}"];
+  if (name) args.push("-n", name);
+  if (cwd) args.push("-c", cwd);
+  const created = await runTmux(args);
+  const [index, windowName] = String(created || "").split("\t");
+  return { ok: true, index: Number(index || 0), name: windowName || name };
+});
+
+ipcMain.handle("tmux:kill-window", async (_event, payload = {}) => {
+  const session = String(payload.session || "").trim();
+  const index = Number(payload.index);
+  if (!session || !Number.isFinite(index)) {
+    return { ok: false, message: "No window selected" };
+  }
+  await runTmux(["kill-window", "-t", `${session}:${index}`]);
+  return { ok: true };
+});
+
 ipcMain.handle("tmux:list-panes", async (_event, payload = {}) => {
   const targetSession = String(payload.session || "");
   const args = [
     "list-panes",
     ...(targetSession ? ["-t", targetSession] : ["-a"]),
     "-F",
-    "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{?pane_active,1,0}\t#{pane_current_command}\t#{pane_current_path}",
+      "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{?pane_active,1,0}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_start_command}\t#{alternate_on}",
   ];
   const out = await runTmux(args, { allowError: true });
   return parsePanes(out);
@@ -973,6 +1063,7 @@ ipcMain.handle("tmux:set-session-mouse", async (_event, payload = {}) => {
 
   const value = payload.enabled ? "on" : "off";
   try {
+    await applySessionClientOptions(session);
     await runTmux(["set-option", "-t", session, "mouse", value], { allowError: true });
     return { ok: true, value };
   } catch (error) {
@@ -1067,20 +1158,23 @@ ipcMain.handle("tmux:scroll-history", async (_event, payload = {}) => {
     return { ok: true, lines: 0 };
   }
 
-  const paneInfo = await activePaneInfoForSession(session);
+  const paneInfo = await activePaneInfoForSession(session, payload.windowIndex);
   const pane = String(paneInfo?.paneId || "");
   if (!pane) {
     return { ok: false, message: "No active pane for session" };
   }
+  if (paneInfo?.alternateOn) {
+    return { ok: true, lines: 0, skipped: true, alternateOn: true };
+  }
 
-  const command = lines < 0 ? "scroll-up" : "scroll-down";
+  const scrollCommand = lines < 0 ? "scroll-up" : "scroll-down";
   const repeatCount = String(Math.max(1, Math.min(20, Math.abs(lines))));
 
   try {
     if (!paneInfo?.inMode) {
       await runTmux(["copy-mode", "-e", "-t", pane], { allowError: true });
     }
-    await runTmux(["send-keys", "-N", repeatCount, "-t", pane, "-X", command], {
+    await runTmux(["send-keys", "-N", repeatCount, "-t", pane, "-X", scrollCommand], {
       allowError: true,
     });
     return { ok: true, paneId: pane, lines };
@@ -1127,6 +1221,7 @@ ipcMain.handle("pty:create", (event, payload = {}) => {
   });
 
   ptys.set(id, proc);
+  void applySessionClientOptions(session).catch(() => {});
   return { id };
 });
 

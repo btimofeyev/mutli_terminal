@@ -4,7 +4,7 @@
 Tmux Chrome is a Linux desktop app (Electron + xterm + node-pty + tmux) for managing tmux sessions with a polished GUI.
 
 It provides:
-- A searchable working-directory sidebar with per-directory sessions
+- A T3-style project sidebar: click a folder to open or create its terminal session
 - Quick session controls (new, close, pin, rename)
 - Per-session quick actions (start, restart, stop) with editable command sets
 - Window tabs for the active session
@@ -17,7 +17,8 @@ Make tmux feel as fast and practical as a modern terminal manager, while keeping
 
 Design goals:
 - Fast switching between many running contexts
-- Minimal friction for session lifecycle actions
+- Stable project list (no recency restacking)
+- Minimal chrome: folder list, terminals, optional split
 - Keyboard-first workflows
 - Linux-first behavior and shortcuts
 
@@ -48,6 +49,7 @@ Persisted fields include:
 - `pinnedSessions`
 - `presets`
 - `workingDirectories`
+- `hiddenDirectories` (removed sidebar folders stay hidden from auto-discover)
 - `sessionActions`
 - `lastSort`
 - `sessionRecency`

@@ -499,6 +499,7 @@ function compareSwitchItems(a, b, query, orderIndex) {
 // Item builder functions
 function getActionItems() {
   const activeSession = deps.getActiveSession?.() || "";
+  const selectedDirectoryId = deps.getSelectedDirectoryId?.() || "";
   const activeQuick = activeSession ? deps.sessionQuickActionAvailability?.(activeSession) : null;
   const settings = deps.getSettings?.() || {};
   const isSessionPinned = deps.isSessionPinned || (() => false);
@@ -626,9 +627,22 @@ function getActionItems() {
     {
       type: "action",
       id: "folder-create",
-      label: "Add Working Directory",
-      meta: "Add workspace group",
+      label: "Add Project Folder",
+      meta: "Add to sidebar",
       run: async () => deps.createWorkingDirectoryFlow?.(),
+    },
+    {
+      type: "action",
+      id: "folder-remove",
+      label: "Remove Project Folder",
+      meta: "Hide from sidebar",
+      run: async () => {
+        const selectedDirectoryId = deps.getSelectedDirectoryId?.() || "";
+        const entry = selectedDirectoryId ? deps.directoryById?.(selectedDirectoryId) : null;
+        if (!entry) return;
+        await deps.removeWorkingDirectoryFlow?.(entry);
+      },
+      disabled: !selectedDirectoryId,
     },
     {
       type: "action",

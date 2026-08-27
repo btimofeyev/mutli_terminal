@@ -32,10 +32,21 @@ import { buildWorkspaces } from "./workspace-model.js";
 const api = window.tmuxChrome;
 
 const sessionLabel = document.getElementById("sessionLabel");
+const crumbProject = document.getElementById("crumbProject");
 const sessionCount = document.getElementById("sessionCount");
 const sessionSearch = document.getElementById("sessionSearch");
 const sessionList = document.getElementById("sessionList");
 const windowTabs = document.getElementById("windowTabs");
+const addProjectBtn = document.getElementById("addProjectBtn");
+const sidebarNewBtn = document.getElementById("sidebarNewBtn");
+const newTerminalBtn = document.getElementById("newTerminalBtn");
+const emptyWorkspace = document.getElementById("emptyWorkspace");
+const terminalWrap = document.querySelector(".terminal-wrap");
+const splitToggleBtn = document.getElementById("splitToggleBtn");
+const terminalHostB = document.getElementById("terminalB");
+const secondaryEmpty = document.getElementById("secondaryEmpty");
+const primarySurface = document.querySelector('[data-surface="primary"]');
+const secondarySurface = document.querySelector('[data-surface="secondary"]');
 const paletteOverlay = document.getElementById("palette");
 const notificationPanel = document.getElementById("notificationPanel");
 const notificationList = document.getElementById("notificationList");
@@ -43,8 +54,6 @@ const notificationPanelSummary = document.getElementById("notificationPanelSumma
 const clearNotificationsBtn = document.getElementById("clearNotificationsBtn");
 const closeNotificationPanelBtn = document.getElementById("closeNotificationPanelBtn");
 
-const dockNewBtn = document.getElementById("dockNewBtn");
-const dockCloseBtn = document.getElementById("dockCloseBtn");
 const dockPaletteBtn = document.getElementById("dockPaletteBtn");
 
 const statusLeft = document.getElementById("statusLeft");
@@ -53,7 +62,6 @@ const statusRight = document.getElementById("statusRight");
 const closeBtn = document.getElementById("closeBtn");
 const minimizeBtn = document.getElementById("minimizeBtn");
 const maximizeBtn = document.getElementById("maximizeBtn");
-const themeToggle = document.getElementById("themeToggle");
 
 // palette and sheet DOM elements are now in palette.js
 
@@ -67,42 +75,61 @@ const terminal = new Terminal({
   fontFamily:
     "'JetBrainsMono Nerd Font', 'CaskaydiaMono Nerd Font', 'Fira Code', 'DejaVu Sans Mono', monospace",
   fontSize: 13,
-  lineHeight: 1.24,
-  convertEol: true,
+  lineHeight: 1,
+  convertEol: false,
   scrollback: 50000,
   theme: {
-    background: "#fbfaf7",
-    foreground: "#242424",
-    cursor: "#3f3f3f",
-    selectionBackground: "#d8d2c5",
-    black: "#242424",
-    red: "#a54d4d",
-    green: "#34785d",
-    yellow: "#8a6f2a",
-    blue: "#53637a",
-    magenta: "#765777",
-    cyan: "#3f6f73",
-    white: "#e8e3da",
-    brightBlack: "#8a867f",
-    brightRed: "#b76464",
-    brightGreen: "#43876b",
-    brightYellow: "#9a7d34",
-    brightBlue: "#69778c",
-    brightMagenta: "#886888",
-    brightCyan: "#527d81",
-    brightWhite: "#fdfcf9",
+    background: "#10151c",
+    foreground: "#e8edf4",
+    cursor: "#d7e2ff",
+    selectionBackground: "#2a3a55",
+    black: "#10151c",
+    red: "#f07178",
+    green: "#7fd3a8",
+    yellow: "#e6c07b",
+    blue: "#7aa2f7",
+    magenta: "#c3a6ff",
+    cyan: "#7dc4c4",
+    white: "#e8edf4",
+    brightBlack: "#6b7788",
+    brightRed: "#f07178",
+    brightGreen: "#7fd3a8",
+    brightYellow: "#e6c07b",
+    brightBlue: "#7aa2f7",
+    brightMagenta: "#c3a6ff",
+    brightCyan: "#7dc4c4",
+    brightWhite: "#f5f8fc",
   },
 });
 
 const fitAddon = new FitAddon();
 terminal.loadAddon(fitAddon);
 terminal.open(terminalHost);
-fitAddon.fit();
+fitTerminal(terminal, fitAddon);
+
+const terminalB = new Terminal({
+  cursorBlink: true,
+  cursorInactiveStyle: "bar",
+  rightClickSelectsWord: true,
+  fontFamily: terminal.options.fontFamily,
+  fontSize: 13,
+  lineHeight: 1,
+  convertEol: false,
+  scrollback: 50000,
+  theme: terminal.options.theme,
+});
+const fitAddonB = new FitAddon();
+terminalB.loadAddon(fitAddonB);
+if (terminalHostB) {
+  terminalB.open(terminalHostB);
+  fitTerminal(terminalB, fitAddonB);
+}
 
 const defaultSettings = {
   pinnedSessions: [],
   presets: [],
   workingDirectories: [],
+  hiddenDirectories: [],
   directoryLastActiveSession: {},
   sessionRestoreSnapshots: [],
   sessionOrder: [],
@@ -116,8 +143,9 @@ const defaultSettings = {
     activeWorkspace: "",
     sidebarWidth: 282,
     notificationPanelOpen: false,
+    layout: "single",
   },
-  appearanceTheme: "light",
+  appearanceTheme: "dark",
 };
 
 // primaryModifierLabel is now imported from palette.js
@@ -130,7 +158,14 @@ let workspaces = [];
 let activeSession = "";
 let selectedDirectoryId = "";
 let activePtyId = "";
+let secondaryPtyId = "";
+let secondaryViewSession = "";
+let primaryWindowIndex = 0;
+let secondaryWindowIndex = 0;
+let focusedSurface = "primary";
 let windows = [];
+const expandedFolderBodies = new Set();
+const FOLDER_PREVIEW_LIMIT = 3;
 
 let uiMode = "Normal";
 let busyCount = 0;
@@ -566,11 +601,18 @@ function normalizeWorkspaceMetadataCache(rawMap) {
 function normalizeWorkspaceView(rawView) {
   const view = rawView && typeof rawView === "object" ? rawView : {};
   const sidebarWidth = Number(view.sidebarWidth);
+  const layout = String(view.layout || "single");
   return {
     activeWorkspace: String(view.activeWorkspace || "").trim(),
     sidebarWidth: Number.isFinite(sidebarWidth) ? Math.max(220, Math.min(520, Math.trunc(sidebarWidth))) : 282,
     notificationPanelOpen: Boolean(view.notificationPanelOpen),
+    layout: layout === "side" || layout === "stack" ? "side" : "single",
   };
+}
+
+function normalizeHiddenDirectories(raw) {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.map((item) => normalizePath(item)).filter(Boolean))];
 }
 
 function normalizeAppearanceTheme(value) {
@@ -601,36 +643,35 @@ const terminalThemes = {
     brightWhite: "#fdfcf9",
   },
   dark: {
-    background: "#1f1f20",
-    foreground: "#e9e6df",
-    cursor: "#f1eee7",
-    selectionBackground: "#4b4842",
-    black: "#242426",
-    red: "#d7827e",
-    green: "#8fbfa3",
-    yellow: "#d2b879",
-    blue: "#9ba7b8",
-    magenta: "#c0a1c2",
-    cyan: "#91babd",
-    white: "#dfdbd2",
-    brightBlack: "#77736b",
-    brightRed: "#e19591",
-    brightGreen: "#a2d1b4",
-    brightYellow: "#dec98d",
-    brightBlue: "#adb8c7",
-    brightMagenta: "#d0b3d2",
-    brightCyan: "#a6cccf",
-    brightWhite: "#fbf7ef",
+    background: "#10151c",
+    foreground: "#e8edf4",
+    cursor: "#d7e2ff",
+    selectionBackground: "#2a3a55",
+    black: "#10151c",
+    red: "#f07178",
+    green: "#7fd3a8",
+    yellow: "#e6c07b",
+    blue: "#7aa2f7",
+    magenta: "#c3a6ff",
+    cyan: "#7dc4c4",
+    white: "#e8edf4",
+    brightBlack: "#6b7788",
+    brightRed: "#f07178",
+    brightGreen: "#7fd3a8",
+    brightYellow: "#e6c07b",
+    brightBlue: "#7aa2f7",
+    brightMagenta: "#c3a6ff",
+    brightCyan: "#7dc4c4",
+    brightWhite: "#f5f8fc",
   },
 };
 
 function applyAppearanceTheme() {
   const theme = normalizeAppearanceTheme(settings.appearanceTheme);
+  document.documentElement.classList.add("app-t3");
   document.documentElement.dataset.theme = theme;
   terminal.options.theme = terminalThemes[theme];
-  if (themeToggle) {
-    themeToggle.checked = theme === "dark";
-  }
+  terminalB.options.theme = terminalThemes[theme];
 }
 
 function toggleAppearanceTheme() {
@@ -1067,10 +1108,15 @@ async function restoreSessionsFromSettings() {
   return { restored, failed };
 }
 
+function persistSettings() {
+  clearTimeout(settingsSaveTimer);
+  return api.app.writeSettings(settings).catch(() => {});
+}
+
 function scheduleSettingsWrite() {
   clearTimeout(settingsSaveTimer);
   settingsSaveTimer = setTimeout(() => {
-    api.app.writeSettings(settings).catch(() => {});
+    persistSettings();
   }, 260);
 }
 
@@ -1107,15 +1153,41 @@ function updateStatusline() {
   statusRight.textContent = summary;
 }
 
+function activeDirectoryEntry() {
+  if (selectedDirectoryId) {
+    const selected = directoryById(selectedDirectoryId);
+    if (selected) return selected;
+  }
+  if (activeSession) {
+    const directoryId = matchedDirectoryIdForSession(activeSession);
+    if (directoryId) return directoryById(directoryId);
+  }
+  return null;
+}
+
 function updateUiState() {
   const disabledByBusy = busyCount > 0;
-  sessionLabel.textContent = activeSession || "No Session";
+  const directory = activeDirectoryEntry();
+  if (crumbProject) {
+    crumbProject.textContent = directory?.name || "Projects";
+  }
+  const currentTerminal = activeTerminalWindow();
+  sessionLabel.textContent =
+    (currentTerminal && terminalLabel(currentTerminal)) ||
+    activeSession ||
+    (directory ? "New terminal" : "Select a folder");
   const activeUnread = activeSession ? unreadNotificationCount(activeSession) : 0;
-  terminalHost.parentElement?.classList.toggle("has-notification", activeUnread > 0);
+  terminalWrap?.classList.toggle("has-notification", activeUnread > 0);
+  terminalWrap?.classList.toggle("is-empty", !activeSession);
+  applyLayoutChrome();
 
-  dockCloseBtn.disabled = disabledByBusy || !activeSession;
-  dockNewBtn.disabled = disabledByBusy;
-  dockPaletteBtn.disabled = disabledByBusy;
+  if (emptyWorkspace) {
+    emptyWorkspace.hidden = Boolean(activeSession);
+  }
+  const canCreateTerminal = !disabledByBusy && Boolean(activeSession || directory);
+  if (newTerminalBtn) newTerminalBtn.disabled = !canCreateTerminal;
+  if (sidebarNewBtn) sidebarNewBtn.disabled = !canCreateTerminal;
+  if (dockPaletteBtn) dockPaletteBtn.disabled = disabledByBusy;
 
   updateStatusline();
 }
@@ -1144,7 +1216,9 @@ function renderWindowTabs() {
   for (const win of windows) {
     const btn = document.createElement("button");
     btn.className = `tab ${win.active ? "active" : ""}`;
-    btn.textContent = `${win.index} ${win.name || "window"} (${win.panes})`;
+    btn.textContent = win.name && win.name !== "zsh" && win.name !== "bash" && win.name !== "fish"
+      ? win.name
+      : `Terminal ${win.index}`;
     btn.addEventListener("click", async () => {
       if (!activeSession) return;
       await api.tmux.selectWindow({ session: activeSession, index: win.index });
@@ -1173,10 +1247,14 @@ async function refreshWindows() {
   if (!activeSession) {
     windows = [];
     renderWindowTabs();
+    renderSessions();
+    updateUiState();
     return;
   }
   windows = await api.tmux.listWindows({ session: activeSession });
   renderWindowTabs();
+  renderSessions();
+  updateUiState();
 }
 
 async function loadSwitcherData(options = {}) {
@@ -1424,7 +1502,7 @@ function buildDirectoryGroups(query) {
   }
 
   if (!queryLower) {
-    const output = groups.filter((group) => group.sessions.length > 0);
+    const output = [...groups];
     if (unassigned.sessions.length > 0) output.push(unassigned);
     return output;
   }
@@ -1468,6 +1546,263 @@ function directoryPrimarySession(group) {
     return String(group.sessions[0].name || "");
   }
   return "";
+}
+
+function windowsForSessions(sessionNames) {
+  const names = new Set((sessionNames || []).map((name) => String(name || "")).filter(Boolean));
+  const fromAll = switcherWindows.filter((win) => names.has(win.session));
+  if (fromAll.length > 0) return fromAll;
+  if (activeSession && names.has(activeSession)) {
+    return windows.map((win) => ({ ...win, session: activeSession }));
+  }
+  return [];
+}
+
+function windowsForGroup(group) {
+  return windowsForSessions((group?.sessions || []).map((session) => session.name));
+}
+
+function isShellWindowName(name) {
+  const clean = String(name || "").trim().toLowerCase();
+  return !clean || ["zsh", "bash", "fish", "sh", "tmux"].includes(clean);
+}
+
+function windowPane(win) {
+  if (!win) return null;
+  const panes = switcherPanes.filter(
+    (pane) => pane.session === win.session && Number(pane.windowIndex) === Number(win.index),
+  );
+  return panes.find((pane) => pane.active) || panes[0] || null;
+}
+
+function shortCommandLabel(raw) {
+  const text = String(raw || "").trim().replace(/^["']|["']$/g, "");
+  if (!text) return "";
+  const token = text.split(/\s+/)[0] || "";
+  const base = token.split("/").filter(Boolean).pop() || token;
+  const clean = base.replace(/^-/, "");
+  if (!clean || isShellPaneCommand(clean)) return "";
+  return clean.length > 16 ? `${clean.slice(0, 14)}…` : clean;
+}
+
+function terminalLabel(win) {
+  const pane = windowPane(win);
+  const fromCommand = shortCommandLabel(pane?.command) || shortCommandLabel(pane?.startCommand);
+  if (fromCommand) return fromCommand;
+  const name = String(win?.name || "").trim();
+  if (name && !isShellWindowName(name) && name !== win?.session) return name;
+  return `Terminal ${win?.index || 1}`;
+}
+
+function activeTerminalWindow() {
+  if (!activeSession) return null;
+  const list = windowsForSessions([activeSession]);
+  return list.find((win) => win.active) || list[0] || null;
+}
+
+function currentLayout() {
+  return normalizeWorkspaceView(settings.workspaceView).layout;
+}
+
+function isSplitLayout(layout = currentLayout()) {
+  return layout === "side";
+}
+
+function isActiveTerminal(win) {
+  if (!win || activeSession !== win.session) return false;
+  if (isSplitLayout()) {
+    return Number(win.index) === Number(primaryWindowIndex) || Number(win.index) === Number(secondaryWindowIndex);
+  }
+  return Boolean(win.active || Number(win.index) === Number(primaryWindowIndex));
+}
+
+function applyLayoutChrome(layout = currentLayout()) {
+  if (terminalWrap) terminalWrap.dataset.view = layout;
+  if (secondarySurface) secondarySurface.hidden = !isSplitLayout(layout);
+  if (splitToggleBtn) {
+    const split = isSplitLayout(layout);
+    splitToggleBtn.classList.toggle("active", split);
+    splitToggleBtn.setAttribute("aria-pressed", String(split));
+  }
+  if (primarySurface) primarySurface.classList.toggle("active", focusedSurface === "primary");
+  if (secondarySurface) secondarySurface.classList.toggle("active", focusedSurface === "secondary");
+}
+
+async function closeSecondaryPty() {
+  if (!secondaryPtyId) {
+    secondaryViewSession = "";
+    secondaryWindowIndex = 0;
+    if (secondaryEmpty) secondaryEmpty.hidden = false;
+    return;
+  }
+  const old = secondaryPtyId;
+  secondaryPtyId = "";
+  secondaryViewSession = "";
+  expectedPtyExitIds.add(old);
+  await api.pty.kill({ id: old });
+  terminalB.clear();
+  if (secondaryEmpty) secondaryEmpty.hidden = false;
+}
+
+async function showWindowOnSurface(surface, win) {
+  if (!win?.session) return;
+  if (surface === "secondary") {
+    const ensured = await api.tmux.ensureViewSession({ session: win.session });
+    const viewSession = ensured?.session;
+    if (!viewSession) throw new Error(ensured?.message || "Could not open split view");
+    await api.tmux.selectWindow({ session: viewSession, index: win.index });
+    if (!secondaryPtyId || secondaryViewSession !== viewSession) {
+      if (secondaryPtyId) await closeSecondaryPty();
+      fitTerminal(terminalB, fitAddonB);
+      const created = await api.pty.create({
+        session: viewSession,
+        cols: terminalB.cols,
+        rows: terminalB.rows,
+      });
+      secondaryPtyId = created.id;
+      secondaryViewSession = viewSession;
+      ptySessionById.set(created.id, win.session);
+    }
+    secondaryWindowIndex = Number(win.index);
+    if (secondaryEmpty) secondaryEmpty.hidden = true;
+    return;
+  }
+
+  if (activeSession !== win.session || !activePtyId) {
+    await openSession(win.session);
+  }
+  await api.tmux.selectWindow({ session: win.session, index: win.index });
+  primaryWindowIndex = Number(win.index);
+}
+
+async function syncSplitView() {
+  applyLayoutChrome();
+  if (!activeSession || !isSplitLayout()) {
+    await closeSecondaryPty();
+    requestAnimationFrame(() => {
+      resizePty().catch(() => {});
+    });
+    return;
+  }
+
+  const list = windowsForSessions([activeSession]);
+  if (list.length === 0) {
+    await closeSecondaryPty();
+    return;
+  }
+
+  const primary =
+    list.find((win) => Number(win.index) === Number(primaryWindowIndex)) ||
+    list.find((win) => win.active) ||
+    list[0];
+  const secondary =
+    list.find((win) => Number(win.index) === Number(secondaryWindowIndex) && Number(win.index) !== Number(primary.index)) ||
+    list.find((win) => Number(win.index) !== Number(primary.index)) ||
+    null;
+
+  if (primary && activeSession === primary.session && activePtyId) {
+    await api.tmux.selectWindow({ session: primary.session, index: primary.index });
+    primaryWindowIndex = Number(primary.index);
+  }
+  if (secondary) {
+    await showWindowOnSurface("secondary", secondary);
+  } else {
+    await closeSecondaryPty();
+    secondaryWindowIndex = 0;
+  }
+
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      resizePty().catch(() => {});
+    });
+  });
+}
+
+async function setTerminalLayout(layout) {
+  const next = layout === "side" ? "side" : "single";
+  settings.workspaceView = {
+    ...normalizeWorkspaceView(settings.workspaceView),
+    layout: next,
+  };
+  scheduleSettingsWrite();
+  if (next === "single" && focusedSurface === "secondary" && secondaryWindowIndex) {
+    focusedSurface = "primary";
+    if (activeSession) {
+      await api.tmux.selectWindow({ session: activeSession, index: secondaryWindowIndex });
+      primaryWindowIndex = secondaryWindowIndex;
+    }
+  }
+  await syncSplitView();
+  renderSessions();
+  updateUiState();
+}
+
+async function activateTerminalFlow(win) {
+  if (!win?.session) return;
+  setSingleSessionSelection(win.session);
+  if (isSplitLayout()) {
+    const alreadyPrimary = Number(win.index) === Number(primaryWindowIndex) && win.session === activeSession;
+    const alreadySecondary = Number(win.index) === Number(secondaryWindowIndex) && win.session === activeSession;
+    if (alreadyPrimary) focusedSurface = "primary";
+    else if (alreadySecondary) focusedSurface = "secondary";
+    await showWindowOnSurface(focusedSurface, win);
+    applyLayoutChrome();
+    await refreshWindows();
+    return;
+  }
+  if (activeSession !== win.session || !activePtyId) {
+    await openSession(win.session);
+  }
+  await api.tmux.selectWindow({ session: win.session, index: win.index });
+  primaryWindowIndex = Number(win.index);
+  await refreshWindows();
+}
+
+async function closeTerminalFlow(win) {
+  if (!win?.session) return;
+  const siblings = windowsForSessions([win.session]);
+  if (siblings.length <= 1) {
+    await closeSessionByNameFlow(win.session);
+    return;
+  }
+  await api.tmux.killWindow({ session: win.session, index: win.index });
+  await refreshSessions();
+}
+
+function renderTerminalRow(win) {
+  const unread = getSessionUnreadCount(win.session) > 0 && !isActiveTerminal(win);
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = `terminal-row${isActiveTerminal(win) ? " active" : ""}${unread ? " unread" : ""}`;
+  row.title = `${win.session}:${win.index}`;
+
+  const name = document.createElement("span");
+  name.className = "terminal-name";
+  name.textContent = terminalLabel(win);
+
+  const mark = document.createElement("span");
+  mark.className = "terminal-mark";
+  if (unread) mark.dataset.dot = "1";
+
+  const close = document.createElement("span");
+  close.className = "terminal-close";
+  close.textContent = "×";
+  close.addEventListener("click", (event) => {
+    event.stopPropagation();
+    closeTerminalFlow(win).catch((error) => {
+      showToast(error.message || String(error), "error");
+    });
+  });
+
+  row.appendChild(name);
+  row.appendChild(mark);
+  row.appendChild(close);
+  row.addEventListener("click", () => {
+    activateTerminalFlow(win).catch((error) => {
+      showToast(error.message || String(error), "error");
+    });
+  });
+  return row;
 }
 
 async function activateDirectoryPrimaryFlow(group) {
@@ -1600,6 +1935,113 @@ function renderSessionRow(session) {
   return row;
 }
 
+function renderSectionLabel(text) {
+  const label = document.createElement("div");
+  label.className = "list-section-label";
+  label.textContent = text;
+  return label;
+}
+
+function renderProjectRow(group) {
+  const selected = Boolean(group.id && group.id === selectedDirectoryId);
+  const primary = directoryPrimarySession(group);
+  const active = Boolean(primary && primary === activeSession);
+
+  const wrap = document.createElement("div");
+  wrap.className = `project-row-wrap${selected || active ? " active" : ""}`;
+
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = `project-row${selected || active ? " active" : ""}`;
+  row.title = group.path ? `${group.name}\n${group.path}` : group.name;
+
+  const icon = document.createElement("span");
+  icon.className = "project-icon";
+  icon.innerHTML =
+    '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 4.5h3l1 1.25H12.5v6H3.5z" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>';
+
+  const title = document.createElement("span");
+  title.className = "project-title";
+  title.textContent = group.name;
+
+  row.appendChild(icon);
+  row.appendChild(title);
+  row.addEventListener("click", () => {
+    if (group.unassigned) {
+      setDirectoryCollapsed(group.id, !isDirectoryCollapsed(group.id));
+      renderSessions();
+      return;
+    }
+    setSelectedDirectory(group.id);
+    setDirectoryCollapsed(group.id, false);
+    activateDirectoryPrimaryFlow(group).catch((error) => {
+      showToast(error.message || String(error), "error");
+    });
+  });
+  wrap.appendChild(row);
+
+  if (!group.unassigned && group.id) {
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "project-remove";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", `Remove ${group.name}`);
+    remove.title = "Remove from sidebar";
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const entry = directoryById(group.id);
+      if (!entry) return;
+      removeWorkingDirectoryFlow(entry).catch((error) => {
+        showToast(error.message || String(error), "error");
+      });
+    });
+    wrap.appendChild(remove);
+  }
+
+  return wrap;
+}
+
+function isWindowItem(item) {
+  return Boolean(item && item.session && item.index != null);
+}
+
+function renderFolderItems(group) {
+  const terminals = windowsForGroup(group);
+  return terminals.length > 0 ? terminals : group.sessions || [];
+}
+
+function renderFolderBody(group) {
+  const items = renderFolderItems(group);
+  if (items.length === 0) return null;
+
+  const key = group.id || "unassigned";
+  const querying = Boolean(sessionSearch.value.trim());
+  const showAll = querying || expandedFolderBodies.has(key);
+  const visible = showAll ? items : items.slice(0, FOLDER_PREVIEW_LIMIT);
+
+  const body = document.createElement("div");
+  body.className = "folder-body";
+  for (const item of visible) {
+    body.appendChild(isWindowItem(item) ? renderTerminalRow(item) : renderSessionRow(item));
+  }
+
+  if (items.length > FOLDER_PREVIEW_LIMIT) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "folder-more";
+    more.textContent = showAll ? "Show less" : "Show more";
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (expandedFolderBodies.has(key)) expandedFolderBodies.delete(key);
+      else expandedFolderBodies.add(key);
+      renderSessions();
+    });
+    body.appendChild(more);
+  }
+
+  return body;
+}
+
 function renderSessions() {
   rebuildWorkspaces();
   const query = sessionSearch.value.trim();
@@ -1607,104 +2049,41 @@ function renderSessions() {
     const workspace = workspaceForSession(session.name);
     return workspace ? workspaceMatchesQuery(workspace, query.toLowerCase()) : sessionMatchesQuery(session, query.toLowerCase());
   });
-  sessionCount.textContent = String(workspaces.length);
-  sessionList.innerHTML = "";
-
   const groups = buildDirectoryGroups(query);
+  sessionCount.textContent = String(groups.filter((group) => !group.unassigned).length);
+  sessionList.innerHTML = "";
 
   if (groups.length === 0) {
     const empty = document.createElement("div");
     empty.className = "session-empty";
-    empty.textContent = query ? "No matching workspaces" : "No workspaces yet";
+    empty.textContent = query ? "No matching projects" : "Add a project folder";
     sessionList.appendChild(empty);
     return;
   }
 
-  for (const group of groups) {
-    const section = document.createElement("section");
-    section.className = "folder-section";
-    const collapsed = group.id ? isDirectoryCollapsed(group.id) : false;
-    const selected = Boolean(group.id && group.id === selectedDirectoryId);
+  const assigned = groups
+    .filter((group) => !group.unassigned)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  const unassigned = groups.filter((group) => group.unassigned);
 
-    const header = document.createElement("div");
-    header.className =
-      `folder-header${group.id ? "" : " static"}${collapsed ? " collapsed" : ""}` +
-      `${selected ? " selected" : ""}`;
-
-    const mainBtn = document.createElement("button");
-    mainBtn.className = "folder-header-main";
-    mainBtn.type = "button";
-    mainBtn.title = group.path ? `${group.name}\n${group.path}` : group.name;
-
-    const labelWrap = document.createElement("span");
-    labelWrap.className = "folder-label";
-
-    const label = document.createElement("span");
-    label.className = "folder-name";
-    label.textContent = group.name;
-    labelWrap.appendChild(label);
-    mainBtn.appendChild(labelWrap);
-
-    mainBtn.addEventListener("click", () => {
-      if (!group.id || group.sessions.length === 0) return;
-      setSelectedDirectory(group.id);
-      setDirectoryCollapsed(group.id, !collapsed);
-      renderSessions();
-    });
-
-    mainBtn.addEventListener("keydown", (event) => {
-      if (!group.directory) return;
-      if (event.key !== "Enter") return;
-      event.preventDefault();
-      setSelectedDirectory(group.id);
-      activateDirectoryPrimaryFlow(group).catch((error) => {
-        showToast(error.message || String(error), "error");
-      });
-    });
-
-    mainBtn.addEventListener("dblclick", (event) => {
-      if (!group.directory) return;
-      event.preventDefault();
-      setSelectedDirectory(group.id);
-      activateDirectoryPrimaryFlow(group).catch((error) => {
-        showToast(error.message || String(error), "error");
-      });
-    });
-
-    header.appendChild(mainBtn);
-
-    if (group.directory) {
-      const addBtn = document.createElement("button");
-      addBtn.className = "folder-head-btn folder-inline-add";
-      addBtn.type = "button";
-      addBtn.title = `New shell session in ${group.name}`;
-      addBtn.textContent = "+";
-      addBtn.addEventListener("click", (event) => {
-        event.stopPropagation();
-        setSelectedDirectory(group.id);
-        createSessionForDirectoryFlow(group.directory, { startCodex: false }).catch((error) => {
-          showToast(error.message || String(error), "error");
-        });
-      });
-      header.appendChild(addBtn);
-    }
-
-    section.appendChild(header);
-
-    if (collapsed) {
+  const appendGroups = (items) => {
+    for (const group of items) {
+      const section = document.createElement("section");
+      section.className = "folder-section";
+      section.appendChild(renderProjectRow(group));
+      const body = renderFolderBody(group);
+      if (body) section.appendChild(body);
       sessionList.appendChild(section);
-      continue;
     }
+  };
 
-    const body = document.createElement("div");
-    body.className = "folder-body";
-
-    for (const session of group.sessions) {
-      body.appendChild(renderSessionRow(session));
+  appendGroups(assigned);
+  if (unassigned.length > 0) {
+    sessionList.appendChild(renderSectionLabel("Unassigned"));
+    for (const group of unassigned) {
+      const body = renderFolderBody(group);
+      if (body) sessionList.appendChild(body);
     }
-
-    section.appendChild(body);
-    sessionList.appendChild(section);
   }
 }
 
@@ -1793,6 +2172,7 @@ async function jumpToLatestUnreadFlow() {
 }
 
 async function closeActivePty() {
+  await closeSecondaryPty();
   if (!activePtyId) return;
   const old = activePtyId;
   activePtyId = "";
@@ -1801,10 +2181,25 @@ async function closeActivePty() {
   await api.pty.kill({ id: old });
 }
 
+function fitTerminal(term, addon) {
+  if (!term?.element?.parentElement) return;
+  addon.fit();
+  const cols = Math.max(20, Number(term.cols || 0));
+  const rows = Math.max(8, Number(term.rows || 0) - 1);
+  if (term.cols !== cols || term.rows !== rows) {
+    term.resize(cols, rows);
+  }
+}
+
 async function resizePty() {
-  if (!activePtyId) return;
-  fitAddon.fit();
-  await api.pty.resize({ id: activePtyId, cols: terminal.cols, rows: terminal.rows });
+  if (activePtyId) {
+    fitTerminal(terminal, fitAddon);
+    await api.pty.resize({ id: activePtyId, cols: terminal.cols, rows: terminal.rows });
+  }
+  if (secondaryPtyId) {
+    fitTerminal(terminalB, fitAddonB);
+    await api.pty.resize({ id: secondaryPtyId, cols: terminalB.cols, rows: terminalB.rows });
+  }
 }
 
 async function openSession(name) {
@@ -1846,7 +2241,7 @@ async function openSession(name) {
   updateUiState();
   renderSessions();
 
-  fitAddon.fit();
+  fitTerminal(terminal, fitAddon);
   const created = await api.pty.create({
     session: name,
     cols: terminal.cols,
@@ -1857,11 +2252,21 @@ async function openSession(name) {
 
   // Keep drag-to-select behavior reliable in this app by disabling tmux mouse capture.
   await api.tmux.setSessionMouse({ session: name, enabled: false }).catch(() => {});
+  const paneInfo = await api.tmux.activePaneInfo({ session: name }).catch(() => null);
+  if (paneInfo?.inMode && !isShellPaneCommand(paneInfo.command)) {
+    await api.tmux.copyModeCommand({ session: name, command: "cancel" }).catch(() => {});
+  }
 
   await refreshWindows();
+  const current = windows.find((win) => win.active) || windows[0];
+  if (current) primaryWindowIndex = Number(current.index);
+  await syncSplitView();
   void loadSwitcherData({ force: true }).catch(() => {});
   refreshWorkspaceMetadata({ force: true });
   updateUiState();
+  requestAnimationFrame(() => {
+    resizePty().catch(() => {});
+  });
 }
 
 async function refreshSessionsInternal() {
@@ -1975,6 +2380,9 @@ async function createWorkingDirectoryFlow() {
     return;
   }
   const name = directoryDisplayName(pathValue);
+  settings.hiddenDirectories = normalizeHiddenDirectories(settings.hiddenDirectories).filter(
+    (item) => item !== pathValue,
+  );
 
   const entry = {
     id: nextWorkingDirectoryId(name),
@@ -1996,25 +2404,93 @@ async function removeWorkingDirectoryFlow(entry) {
   if (!current) return;
   closePalette();
 
-  const ok = await showConfirmSheet(
-    "Remove Working Directory",
-    `Remove '${current.name}' from the sidebar? Running sessions will stay under Unassigned.`,
-    "Remove",
-  );
-  if (!ok) return;
-
   settings.workingDirectories = settings.workingDirectories.filter((item) => item.id !== current.id);
   settings.collapsedDirectories = settings.collapsedDirectories.filter((id) => id !== current.id);
   const normalizedPath = normalizePath(current.path);
   if (normalizedPath) {
+    settings.hiddenDirectories = normalizeHiddenDirectories([
+      ...settings.hiddenDirectories,
+      normalizedPath,
+    ]);
     delete settings.directoryLastActiveSession[normalizedPath];
   }
   if (selectedDirectoryId === current.id) {
     selectedDirectoryId = "";
   }
-  scheduleSettingsWrite();
+  await persistSettings();
   renderSessions();
-  showToast(`Removed directory '${current.name}'`, "success");
+  showToast(`Removed '${current.name}'`, "success");
+}
+
+async function mergeDiscoveredDirectories({ force = false } = {}) {
+  const curated =
+    settings.workingDirectories.length > 0 ||
+    normalizeHiddenDirectories(settings.hiddenDirectories).length > 0;
+  if (!force && curated) return;
+  if (typeof api.app.discoverDirectories !== "function") return;
+  let discovered = [];
+  try {
+    discovered = await api.app.discoverDirectories();
+  } catch {
+    return;
+  }
+  if (!Array.isArray(discovered) || discovered.length === 0) return;
+
+  const existing = new Set(settings.workingDirectories.map((entry) => normalizePath(entry.path)));
+  const hidden = new Set(normalizeHiddenDirectories(settings.hiddenDirectories));
+  const additions = [];
+  for (const item of discovered) {
+    const dirPath = normalizePath(item?.path || "");
+    if (!dirPath || existing.has(dirPath) || hidden.has(dirPath)) continue;
+    const name = String(item?.name || "").trim() || directoryDisplayName(dirPath);
+    additions.push({
+      id: nextWorkingDirectoryId(name),
+      name,
+      path: dirPath,
+    });
+    existing.add(dirPath);
+  }
+  if (additions.length === 0) return;
+  settings.workingDirectories = normalizeWorkingDirectories([
+    ...settings.workingDirectories,
+    ...additions,
+  ]);
+  scheduleSettingsWrite();
+}
+
+async function newTerminalFlow() {
+  const directory = activeDirectoryEntry();
+  if (activeSession) {
+    const cwd = directory?.path || sessionCwdByName[activeSession] || "";
+    await runBusy("New terminal", async () => {
+      const nextIndex = windowsForSessions([activeSession]).length + 1;
+      const created = await api.tmux.newWindow({
+        session: activeSession,
+        cwd,
+        name: `Terminal ${nextIndex}`,
+      });
+      if (created?.ok === false) {
+        throw new Error(created.message || "Could not create terminal");
+      }
+      await refreshSessions();
+      if (isSplitLayout() && created?.index) {
+        await showWindowOnSurface(focusedSurface, {
+          session: activeSession,
+          index: created.index,
+          name: created.name,
+        });
+        applyLayoutChrome();
+      } else {
+        await syncSplitView();
+      }
+    });
+    return;
+  }
+  if (directory) {
+    await createSessionForDirectoryFlow(directory, { startCodex: false });
+    return;
+  }
+  showToast("Select a project first", "error");
 }
 
 async function createSessionForDirectoryFlow(entry, options = {}) {
@@ -2713,8 +3189,15 @@ async function readClipboardText() {
   return "";
 }
 
+function selectedTerminalText() {
+  const primary = terminal.getSelection() || "";
+  const secondary = terminalB.getSelection() || "";
+  if (focusedSurface === "secondary") return secondary || primary;
+  return primary || secondary;
+}
+
 async function copySelectionFlow() {
-  const text = terminal.getSelection() || "";
+  const text = selectedTerminalText();
   if (!text) {
     showToast("Nothing selected", "error");
     return;
@@ -2733,7 +3216,7 @@ async function copySelectionFlow() {
 function autoCopySelectionToClipboard() {
   clearTimeout(autoCopySelectionTimer);
   autoCopySelectionTimer = setTimeout(async () => {
-    const text = terminal.getSelection() || "";
+    const text = selectedTerminalText();
     if (!text || text === lastAutoCopiedSelection) return;
     try {
       const ok = await writeClipboardText(text);
@@ -2747,11 +3230,12 @@ function autoCopySelectionToClipboard() {
 }
 
 async function pasteFlow() {
-  if (!activePtyId) return;
+  const targetPty = focusedSurface === "secondary" && secondaryPtyId ? secondaryPtyId : activePtyId;
+  if (!targetPty) return;
   try {
     const text = await readClipboardText();
     if (!text) return;
-    await api.pty.write({ id: activePtyId, data: text });
+    await api.pty.write({ id: targetPty, data: text });
     showToast("Pasted", "success");
   } catch (error) {
     showToast(`Paste failed: ${error.message || error}`, "error");
@@ -2803,16 +3287,33 @@ function cycleSession(direction) {
 
 terminal.onData((data) => {
   if (!activePtyId) return;
+  focusedSurface = "primary";
+  applyLayoutChrome();
   api.pty.write({ id: activePtyId, data });
 });
 
+terminalB.onData((data) => {
+  if (!secondaryPtyId) return;
+  focusedSurface = "secondary";
+  applyLayoutChrome();
+  api.pty.write({ id: secondaryPtyId, data });
+});
+
 terminal.onSelectionChange(() => {
+  autoCopySelectionToClipboard();
+});
+terminalB.onSelectionChange(() => {
   autoCopySelectionToClipboard();
 });
 
 terminalHost.addEventListener("mouseup", () => {
   autoCopySelectionToClipboard();
 });
+if (terminalHostB) {
+  terminalHostB.addEventListener("mouseup", () => {
+    autoCopySelectionToClipboard();
+  });
+}
 
 function wheelDeltaToLineCount(event) {
   const deltaY = Number(event.deltaY || 0);
@@ -2825,58 +3326,150 @@ function wheelDeltaToLineCount(event) {
   return Math.max(1, Math.min(20, Math.round(scaled) || 1)) * Math.sign(deltaY);
 }
 
-function shouldInterceptTerminalWheel(event) {
-  if (!activeSession) return 0;
-  if (event.ctrlKey || event.metaKey) return 0;
-
-  const lines = wheelDeltaToLineCount(event);
-  if (lines === 0) return 0;
-
-  return lines;
+function activePaneCommand() {
+  const pane =
+    switcherPanes.find((item) => item.session === activeSession && item.active) ||
+    switcherPanes.find((item) => item.session === activeSession);
+  return String(pane?.command || "").toLowerCase();
 }
 
-terminalHost.addEventListener(
-  "wheel",
-  (event) => {
-    const lines = shouldInterceptTerminalWheel(event);
-    if (lines) {
+function isShellPaneCommand(command = activePaneCommand()) {
+  return ["", "bash", "zsh", "fish", "sh", "tmux"].includes(String(command || "").toLowerCase());
+}
+
+function scrollTargetForSurface(surface) {
+  if (surface === "secondary" && isSplitLayout()) {
+    return {
+      session: secondaryViewSession || activeSession,
+      windowIndex: secondaryWindowIndex || 0,
+      ptyId: secondaryPtyId,
+      term: terminalB,
+    };
+  }
+  return {
+    session: activeSession,
+    windowIndex: primaryWindowIndex || 0,
+    ptyId: activePtyId,
+    term: terminal,
+  };
+}
+
+function hoveredPaneIsAlternate(windowIndex) {
+  const pane =
+    switcherPanes.find(
+      (item) =>
+        item.session === activeSession &&
+        Number(item.windowIndex) === Number(windowIndex) &&
+        item.active,
+    ) ||
+    switcherPanes.find(
+      (item) => item.session === activeSession && Number(item.windowIndex) === Number(windowIndex),
+    );
+  if (pane?.alternateOn) return true;
+  const command = String(pane?.command || "").toLowerCase();
+  return command.includes("claude");
+}
+
+function encodeAppWheel(event, term) {
+  const steps = Math.max(1, Math.min(8, Math.abs(wheelDeltaToLineCount(event))));
+  const up = event.deltaY < 0;
+  const rect = term?.element?.getBoundingClientRect();
+  let col = 1;
+  let row = 1;
+  if (rect && term.cols > 0 && term.rows > 0 && rect.width > 0 && rect.height > 0) {
+    col = Math.max(
+      1,
+      Math.min(term.cols, Math.floor(((event.clientX - rect.left) / rect.width) * term.cols) + 1),
+    );
+    row = Math.max(
+      1,
+      Math.min(term.rows, Math.floor(((event.clientY - rect.top) / rect.height) * term.rows) + 1),
+    );
+  }
+  const button = up ? 64 : 65;
+  let data = "";
+  for (let i = 0; i < steps; i += 1) {
+    data += `\x1b[<${button};${col};${row}M`;
+  }
+  return data;
+}
+
+function scrollHoveredTerminal(event) {
+  const surface = surfaceFromPoint(event.clientX, event.clientY);
+  focusTerminalSurface(surface, { force: true });
+  const target = scrollTargetForSurface(surface);
+  const lines = wheelDeltaToLineCount(event);
+  if (!target.session || !lines) return;
+
+  const sendToApp = hoveredPaneIsAlternate(target.windowIndex);
+  if (sendToApp) {
+    if (!target.ptyId) return;
+    api.pty.write({ id: target.ptyId, data: encodeAppWheel(event, target.term) }).catch(() => {});
+    return;
+  }
+
+  api.tmux
+    .scrollHistory({
+      session: target.session,
+      windowIndex: target.windowIndex,
+      lines,
+    })
+    .then((result) => {
+      if (result?.skipped && target.ptyId) {
+        return api.pty.write({ id: target.ptyId, data: encodeAppWheel(event, target.term) });
+      }
+      return null;
+    })
+    .catch(() => {});
+}
+
+if (terminalWrap) {
+  terminalWrap.addEventListener(
+    "wheel",
+    (event) => {
+      if (event.ctrlKey || event.metaKey) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
-      api.tmux.scrollHistory({ session: activeSession, lines }).catch(() => {});
+      scrollHoveredTerminal(event);
+    },
+    { passive: false, capture: true },
+  );
+}
+
+terminal.attachCustomWheelEventHandler(() => false);
+terminalB.attachCustomWheelEventHandler(() => false);
+
+function bindTerminalKeys(term) {
+  term.attachCustomKeyEventHandler((event) => {
+    if (event.type !== "keydown") return true;
+    const cmdOrCtrl = event.metaKey || event.ctrlKey;
+    const key = String(event.key || "").toLowerCase();
+
+    if (cmdOrCtrl && event.shiftKey && key === "c") {
+      event.preventDefault();
+      copySelectionFlow().catch(() => {});
+      return false;
     }
-  },
-  { passive: false, capture: true },
-);
 
-terminal.attachCustomWheelEventHandler((event) => {
-  if (shouldInterceptTerminalWheel(event)) {
-    return false;
-  }
-  return true;
-});
+    if (cmdOrCtrl && event.shiftKey && key === "v") {
+      event.preventDefault();
+      pasteFlow().catch(() => {});
+      return false;
+    }
 
-terminal.attachCustomKeyEventHandler((event) => {
-  if (event.type !== "keydown") return true;
-  const cmdOrCtrl = event.metaKey || event.ctrlKey;
-  const key = String(event.key || "").toLowerCase();
+    return true;
+  });
+}
 
-  if (cmdOrCtrl && event.shiftKey && key === "c") {
-    event.preventDefault();
-    copySelectionFlow().catch(() => {});
-    return false;
-  }
-
-  if (cmdOrCtrl && event.shiftKey && key === "v") {
-    event.preventDefault();
-    pasteFlow().catch(() => {});
-    return false;
-  }
-
-  return true;
-});
+bindTerminalKeys(terminal);
+bindTerminalKeys(terminalB);
 
 api.pty.onData((payload) => {
+  if (payload.id === secondaryPtyId) {
+    terminalB.write(payload.data);
+    return;
+  }
   if (payload.id !== activePtyId) return;
   if (activeSession) {
     clearSessionUnread(activeSession);
@@ -2897,6 +3490,12 @@ api.pty.onExit((payload) => {
     activePtyId = "";
     updateUiState();
     terminal.write("\r\n[session detached]\r\n");
+  }
+  if (ptyId === secondaryPtyId) {
+    secondaryPtyId = "";
+    secondaryViewSession = "";
+    updateUiState();
+    terminalB.write("\r\n[session detached]\r\n");
   }
 
   if (!expected && ptySession && exitCode !== 0) {
@@ -2921,34 +3520,85 @@ sessionSearch.addEventListener("blur", () => {
   }
 });
 
-dockNewBtn.addEventListener("click", () => {
-  openPalette("switch");
-});
-
-dockNewBtn.addEventListener("contextmenu", (event) => {
-  event.preventDefault();
-  openPalette("new");
-});
-
-dockCloseBtn.addEventListener("contextmenu", (event) => {
-  event.preventDefault();
-  runSessionQuickActionFlow(activeSession, "restart").catch((error) => {
-    showToast(error.message || String(error), "error");
+if (addProjectBtn) {
+  addProjectBtn.addEventListener("click", () => {
+    createWorkingDirectoryFlow().catch((error) => {
+      showToast(error.message || String(error), "error");
+    });
   });
-});
+}
 
-dockCloseBtn.addEventListener("click", () => {
-  closeActiveSessionFlow().catch((error) => {
-    showToast(error.message || String(error), "error");
+if (newTerminalBtn) {
+  newTerminalBtn.addEventListener("click", () => {
+    newTerminalFlow().catch((error) => {
+      showToast(error.message || String(error), "error");
+    });
   });
-});
+}
 
-dockPaletteBtn.addEventListener("click", () => {
+if (sidebarNewBtn) {
+  sidebarNewBtn.addEventListener("click", () => {
+    newTerminalFlow().catch((error) => {
+      showToast(error.message || String(error), "error");
+    });
+  });
+}
+
+if (splitToggleBtn) {
+  splitToggleBtn.addEventListener("click", () => {
+    const next = isSplitLayout() ? "single" : "side";
+    setTerminalLayout(next).catch((error) => {
+      showToast(error.message || String(error), "error");
+    });
+  });
+}
+
+function isChromeTextField(el) {
+  if (!el) return false;
+  if (el.closest?.(".xterm, .terminal-surface")) return false;
+  if (!el.closest?.("#palette, #sheetOverlay, .sidebar, .workspace-topbar, .search")) return false;
+  const tag = String(el.tagName || "").toLowerCase();
+  return tag === "input" || tag === "textarea" || Boolean(el.isContentEditable);
+}
+
+function canStealTerminalFocus() {
+  if (paletteState.open || sheetState) return false;
+  return !isChromeTextField(document.activeElement);
+}
+
+function surfaceFromPoint(x, y) {
+  if (!isSplitLayout() || !secondarySurface || secondarySurface.hidden) return "primary";
+  const rect = secondarySurface.getBoundingClientRect();
+  if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+    return "secondary";
+  }
+  return "primary";
+}
+
+function focusTerminalSurface(surface, { force = false } = {}) {
+  const next = surface === "secondary" && isSplitLayout() ? "secondary" : "primary";
+  if (focusedSurface !== next) {
+    focusedSurface = next;
+    applyLayoutChrome();
+  }
+  if (!force && !canStealTerminalFocus()) return;
+  const term = next === "secondary" ? terminalB : terminal;
+  if (term.element?.contains(document.activeElement)) return;
+  term.focus();
+}
+
+if (terminalWrap) {
+  terminalWrap.addEventListener("pointermove", (event) => {
+    if (event.buttons) return;
+    focusTerminalSurface(surfaceFromPoint(event.clientX, event.clientY));
+  });
+  terminalWrap.addEventListener("mousedown", (event) => {
+    focusTerminalSurface(surfaceFromPoint(event.clientX, event.clientY), { force: true });
+  });
+}
+
+dockPaletteBtn?.addEventListener("click", () => {
   openPalette("all");
-});
-
-themeToggle?.addEventListener("change", () => {
-  toggleAppearanceTheme();
 });
 
 closeNotificationPanelBtn?.addEventListener("click", () => {
@@ -2966,6 +3616,16 @@ minimizeBtn.addEventListener("click", () => api.window.minimize());
 maximizeBtn.addEventListener("click", () => api.window.toggleMaximize());
 
 window.addEventListener("resize", debounce(resizePty, 100));
+
+const schedulePtyFit = debounce(() => {
+  resizePty().catch(() => {});
+}, 80);
+if (typeof ResizeObserver === "function") {
+  const observer = new ResizeObserver(() => schedulePtyFit());
+  for (const node of [terminalHost, terminalHostB, terminalWrap]) {
+    if (node) observer.observe(node);
+  }
+}
 
 window.addEventListener("pointerdown", (event) => {
   if (!paletteState.open) return;
@@ -3130,6 +3790,7 @@ async function loadSettings() {
       ...loaded,
       pinnedSessions,
       workingDirectories,
+      hiddenDirectories: normalizeHiddenDirectories(loaded?.hiddenDirectories),
       directoryLastActiveSession: safeDirectoryLastActive,
       sessionRestoreSnapshots: normalizeSessionRestoreSnapshots(loaded?.sessionRestoreSnapshots),
       sessionOrder: Array.isArray(loaded?.sessionOrder)
@@ -3163,7 +3824,10 @@ async function loadSettings() {
 
 async function init() {
   await loadSettings();
+  settings.appearanceTheme = "dark";
+  await mergeDiscoveredDirectories();
   applyAppearanceTheme();
+  applyLayoutChrome();
   
   // Initialize palette module with DOM elements and state accessors
   initPalette({
@@ -3221,6 +3885,7 @@ async function init() {
     resetActiveWindowLayout,
     refreshSessions,
     createWorkingDirectoryFlow,
+    removeWorkingDirectoryFlow,
     createPresetFromActiveFlow,
     copySelectionFlow,
     pasteFlow,

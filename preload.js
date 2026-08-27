@@ -16,6 +16,9 @@ contextBridge.exposeInMainWorld("tmuxChrome", {
     listWindows: (payload) => ipcRenderer.invoke("tmux:list-windows", payload),
     listAllWindows: () => ipcRenderer.invoke("tmux:list-all-windows"),
     selectWindow: (payload) => ipcRenderer.invoke("tmux:select-window", payload),
+    newWindow: (payload) => ipcRenderer.invoke("tmux:new-window", payload),
+    killWindow: (payload) => ipcRenderer.invoke("tmux:kill-window", payload),
+    ensureViewSession: (payload) => ipcRenderer.invoke("tmux:ensure-view-session", payload),
     listPanes: (payload) => ipcRenderer.invoke("tmux:list-panes", payload),
     selectPane: (payload) => ipcRenderer.invoke("tmux:select-pane", payload),
     setSessionMouse: (payload) => ipcRenderer.invoke("tmux:set-session-mouse", payload),
@@ -29,6 +32,7 @@ contextBridge.exposeInMainWorld("tmuxChrome", {
     readClipboard: () => ipcRenderer.invoke("app:clipboard:read"),
     writeClipboard: (payload) => ipcRenderer.invoke("app:clipboard:write", payload),
     pickDirectory: (payload) => ipcRenderer.invoke("app:pick-directory", payload),
+    discoverDirectories: () => ipcRenderer.invoke("app:discover-directories"),
   },
   notifications: {
     list: () => ipcRenderer.invoke("notifications:list"),
